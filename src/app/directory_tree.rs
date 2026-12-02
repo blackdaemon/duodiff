@@ -131,8 +131,21 @@ pub struct DirectoryTreeState {
     /// vim's `scrolloff` (`AppSettings::scrolloff`). 0 lets the cursor reach
     /// the viewport's edge.
     scrolloff: usize,
+    /// Rows remembered under a letter (`m` + letter), by path, so a mark
+    /// survives a rescan, a collapse, or a filter that moves its row.
+    marks: HashMap<char, PathBuf>,
     last_click_idx: Option<usize>,
     last_click_time: Option<std::time::Instant>,
+}
+
+/// What [`DirectoryTreeState::jump_to_mark`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkJump {
+    Moved,
+    /// No mark under that letter.
+    Unset,
+    /// The marked path is gone, or hidden by the filter.
+    NotListed,
 }
 
 impl DirectoryTreeState {
@@ -264,7 +277,7 @@ impl DirectoryTreeState {
         if visible_height == 0 {
             return;
         }
-        let margin = self.scrolloff.min((visible_height - 1) / 2);
+        let margin = self.margin(visible_height);
         let selected = self.selected_idx;
         if selected < self.scroll_offset + margin {
             self.scroll_offset = selected.saturating_sub(margin);
@@ -505,21 +518,128 @@ impl DirectoryTreeState {
         let Some(target) = self.next_difference(current.as_deref(), forward) else {
             return false;
         };
+        self.reveal(&target);
+        true
+    }
+
+    /// Select `target`, expanding the directories above it unless a filter
+    /// decides what is listed. Returns false when it is still not listed.
+    fn reveal(&mut self, target: &Path) -> bool {
         if !self.is_filtering() {
-            for ancestor in target
+            let closed: Vec<PathBuf> = target
                 .ancestors()
                 .skip(1)
                 .take_while(|p| !p.as_os_str().is_empty())
-            {
-                self.set_expanded(ancestor, true);
+                .filter(|p| self.expanded.get(*p) == Some(&false))
+                .map(Path::to_path_buf)
+                .collect();
+            // Relist only when a directory opened: every one above the target
+            // already open means it is listed as it is.
+            if !closed.is_empty() {
+                for ancestor in &closed {
+                    self.set_expanded(ancestor, true);
+                }
+                self.refresh();
             }
-            self.refresh();
         }
-        if let Some(idx) = self.rows.iter().position(|row| row.relative_path == target) {
-            self.select_row_at(idx);
-            self.adjust_scroll(self.visible_height);
+        match self.rows.iter().position(|row| row.relative_path == target) {
+            Some(idx) => {
+                self.select_row_at(idx);
+                self.adjust_scroll(self.visible_height);
+                true
+            }
+            None => false,
         }
+    }
+
+    /// Remember the selected row under `letter`. Returns false with nothing
+    /// selected.
+    pub(crate) fn set_mark(&mut self, letter: char) -> bool {
+        let Some(path) = self.selected_row().map(|row| row.relative_path.clone()) else {
+            return false;
+        };
+        self.marks.insert(letter, path);
         true
+    }
+
+    /// Select the row remembered under `letter`.
+    pub(crate) fn jump_to_mark(&mut self, letter: char) -> MarkJump {
+        let Some(path) = self.marks.get(&letter).cloned() else {
+            return MarkJump::Unset;
+        };
+        if self.reveal(&path) {
+            MarkJump::Moved
+        } else {
+            MarkJump::NotListed
+        }
+    }
+
+    /// Scroll the list one row down (`Ctrl+e`), moving the selection only as
+    /// far as it must to stay `scrolloff` rows inside the view.
+    pub(crate) fn scroll_view_down(&mut self) {
+        let height = self.visible_height;
+        if height == 0 || self.rows.is_empty() {
+            return;
+        }
+        if self.scroll_offset < self.rows.len().saturating_sub(height) {
+            self.scroll_offset += 1;
+        }
+        let top = self.scroll_offset + self.margin(height);
+        if self.selected_idx < top {
+            self.selected_idx = top.min(self.rows.len() - 1);
+        }
+    }
+
+    /// Scroll the list one row up (`Ctrl+y`). See
+    /// [`DirectoryTreeState::scroll_view_down`].
+    pub(crate) fn scroll_view_up(&mut self) {
+        let height = self.visible_height;
+        if height == 0 || self.rows.is_empty() {
+            return;
+        }
+        self.scroll_offset = self.scroll_offset.saturating_sub(1);
+        let bottom = (self.scroll_offset + height - 1).saturating_sub(self.margin(height));
+        if self.selected_idx > bottom {
+            self.selected_idx = bottom;
+        }
+    }
+
+    /// Scroll so the selection is at the top of the view, below its
+    /// `scrolloff` margin (`zt`).
+    pub(crate) fn align_selection_top(&mut self) {
+        let offset = self
+            .selected_idx
+            .saturating_sub(self.margin(self.visible_height));
+        self.set_offset_within_list(offset);
+    }
+
+    /// Scroll so the selection is in the middle of the view (`zz`).
+    pub(crate) fn align_selection_center(&mut self) {
+        let offset = self
+            .selected_idx
+            .saturating_sub(self.visible_height.saturating_sub(1) / 2);
+        self.set_offset_within_list(offset);
+    }
+
+    /// Scroll so the selection is at the bottom of the view, above its
+    /// `scrolloff` margin (`zb`).
+    pub(crate) fn align_selection_bottom(&mut self) {
+        let offset = (self.selected_idx + self.margin(self.visible_height) + 1)
+            .saturating_sub(self.visible_height);
+        self.set_offset_within_list(offset);
+    }
+
+    fn set_offset_within_list(&mut self, offset: usize) {
+        if self.visible_height == 0 {
+            return;
+        }
+        self.scroll_offset = offset.min(self.rows.len().saturating_sub(self.visible_height));
+        self.adjust_scroll(self.visible_height);
+    }
+
+    /// The `scrolloff` margin a `height`-row view has room for.
+    fn margin(&self, height: usize) -> usize {
+        self.scrolloff.min(height.saturating_sub(1) / 2)
     }
 
     /// Record a tree click at `idx` for double-click detection (400ms window).
@@ -1367,6 +1487,70 @@ mod tests {
         tree.set_selected_idx(2);
         tree.half_page_up();
         assert_eq!(tree.selected_idx(), 0);
+    }
+
+    /// `Ctrl+e` / `Ctrl+y` scroll the view; the selection moves only when
+    /// the scroll would carry it into the `scrolloff` margin.
+    #[test]
+    fn scrolling_the_view_drags_the_selection_only_at_the_margin() {
+        let mut tree = listed(30, 10, 2);
+        tree.set_selected_idx(5);
+        tree.scroll_view_down();
+        tree.scroll_view_down();
+        assert_eq!((tree.scroll_offset(), tree.selected_idx()), (2, 5));
+        tree.scroll_view_down();
+        tree.scroll_view_down();
+        assert_eq!((tree.scroll_offset(), tree.selected_idx()), (4, 6));
+
+        tree.select_last();
+        assert_eq!(tree.scroll_offset(), 20);
+        tree.scroll_view_down();
+        assert_eq!(tree.scroll_offset(), 20, "never past the last full page");
+        tree.scroll_view_up();
+        // Bottom row 28, less the 2-row margin.
+        assert_eq!((tree.scroll_offset(), tree.selected_idx()), (19, 26));
+    }
+
+    #[test]
+    fn z_commands_put_the_selection_at_the_top_middle_or_bottom() {
+        let mut tree = listed(30, 10, 2);
+        tree.set_selected_idx(15);
+        tree.align_selection_top();
+        assert_eq!(tree.scroll_offset(), 13, "2-row margin above");
+        tree.align_selection_center();
+        assert_eq!(tree.scroll_offset(), 11);
+        tree.align_selection_bottom();
+        assert_eq!(tree.scroll_offset(), 8, "2-row margin below");
+        assert_eq!(tree.selected_idx(), 15, "the selection never moves");
+
+        tree.set_selected_idx(28);
+        tree.align_selection_top();
+        assert_eq!(tree.scroll_offset(), 20, "clamped to the last full page");
+        tree.set_selected_idx(1);
+        tree.align_selection_bottom();
+        assert_eq!(tree.scroll_offset(), 0);
+    }
+
+    /// A mark follows its path: collapsing the directory that holds it and
+    /// jumping back expands it again.
+    #[test]
+    fn a_mark_selects_its_path_again_through_a_collapse() {
+        let mut tree = DirectoryTreeState::default();
+        install(&mut tree, nested_tree());
+        let deepest = tree.rows().len() - 1;
+        tree.set_selected_idx(deepest);
+        let marked = tree.selected_row().unwrap().relative_path.clone();
+        assert!(tree.set_mark('a'));
+
+        tree.set_all_expanded(false);
+        tree.set_selected_idx(0);
+        assert_eq!(tree.jump_to_mark('a'), MarkJump::Moved);
+        assert_eq!(tree.selected_row().unwrap().relative_path, marked);
+        assert_eq!(tree.jump_to_mark('b'), MarkJump::Unset);
+
+        tree.set_pattern("no such row");
+        tree.refresh_for_test(false);
+        assert_eq!(tree.jump_to_mark('a'), MarkJump::NotListed);
     }
 
     #[test]

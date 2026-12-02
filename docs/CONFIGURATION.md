@@ -62,8 +62,8 @@ bound to one could never run:
 | Screen | Keys |
 | --- | --- |
 | Every screen | `;`, `ctrl+p` |
-| Directory Tree | `j`, `k`, `up`, `down`, `space`, `ctrl+f`, `ctrl+b`, `ctrl+d`, `ctrl+u`, `pagedown`, `pageup`, `home`, `end`, `g`, `G` |
-| File Diff | `j`, `k`, `up`, `down`, `left`, `right`, `ctrl+f`, `ctrl+b`, `ctrl+d`, `ctrl+u`, `pagedown`, `pageup`, `home`, `end`, `g`, `G` |
+| Directory Tree | `j`, `k`, `up`, `down`, `space`, `ctrl+f`, `ctrl+b`, `ctrl+d`, `ctrl+u`, `ctrl+e`, `ctrl+y`, `pagedown`, `pageup`, `home`, `end`, `g`, `G`, `z`, `m`, `'`, `` ` `` |
+| File Diff | `j`, `k`, `up`, `down`, `left`, `right`, `ctrl+f`, `ctrl+b`, `ctrl+d`, `ctrl+u`, `ctrl+e`, `ctrl+y`, `pagedown`, `pageup`, `home`, `end`, `g`, `G`, `z`, `m`, `'`, `` ` `` |
 | Config | `j`, `k`, `h`, `l`, `up`, `down`, `left`, `right`, `space`, `enter` |
 | Help | `j`, `k`, `up`, `down`, `1` … `6` |
 

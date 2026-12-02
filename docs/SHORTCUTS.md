@@ -56,6 +56,10 @@ Each pane's bottom border shows the selected row as `n/N` among currently visibl
 | `Ctrl+d` / `Ctrl+u` | Move selection down / up by half a screen |
 | `gg` / `Home` | Select the first row |
 | `G` / `End` | Select the last row |
+| `Ctrl+e` / `Ctrl+y` | Scroll the view down / up one row. The selection moves only as far as it must to stay on screen. |
+| `zz` / `zt` / `zb` | Scroll so the selection is in the middle / at the top / at the bottom of the view |
+| `m` + letter | Mark the selected row under that letter. Marks follow the path, so they survive a rescan, a collapse, or a filter. |
+| `'` or `` ` `` + letter | Select the marked row again, expanding the directories above it. |
 | `h` / `Left` | Collapse selected directory |
 | `l` / `Right` | Expand selected directory |
 | `Space` | Toggle directory expansion (collapse if expanded, expand if collapsed) |
@@ -110,6 +114,10 @@ The built-in viewer only accepts UTF-8 text files up to **10 MiB** per side. B
 | `Ctrl+d` / `Ctrl+u` | Scroll diff content down / up by half a screen |
 | `gg` / `Home` | Scroll to the top |
 | `G` / `End` | Scroll to the bottom |
+| `Ctrl+e` / `Ctrl+y` | Scroll diff content down / up by one line |
+| `zz` / `zt` / `zb` | Scroll so the current line is in the middle / at the top / at the bottom of the view. `[` / `]` then stage the change block at that line. |
+| `m` + letter | Mark the current line under that letter. A mark keeps its line through staging; opening another file pair clears them. |
+| `'` or `` ` `` + letter | Return to the marked line. |
 | `Left` / `Right` | Scroll diff content horizontally (only when line wrap is disabled) |
 | `N` / `Alt+Down` | Jump to the next change block (skips unchanged lines) |
 | `P` / `Alt+Up` | Jump to the previous change block (skips unchanged lines) |

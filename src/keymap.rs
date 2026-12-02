@@ -16,7 +16,7 @@ mod overrides;
 
 #[cfg(test)]
 pub(crate) use gestures::shown_keys as gesture_keys;
-pub use gestures::Gesture;
+pub use gestures::{complete, Gesture, Prefix};
 
 /// One keyboard chord bound to a [`Command`].
 ///

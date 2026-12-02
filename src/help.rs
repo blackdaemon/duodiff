@@ -104,6 +104,12 @@ Navigation
                  move selection down / up half a screen
   gg / Home      select the first row
   G / End        select the last row
+  Ctrl+e / Ctrl+y
+                 scroll the view down / up one row; the selection
+                 moves only to stay on screen
+  zz / zt / zb   scroll the selection to the middle / top / bottom
+  m, ' / `       m + letter marks the selected row; ' or ` + letter
+                 selects it again, expanding the folders above it
   {collapse}collapse the selected directory
   {expand}expand the selected directory
   Space          toggle expand/collapse
@@ -218,6 +224,11 @@ Actions
                  scroll down / up half a screen
   gg / Home      scroll to the top
   G / End        scroll to the bottom
+  Ctrl+e / Ctrl+y
+                 scroll down / up one line
+  zz / zt / zb   scroll the current line to the middle / top / bottom
+  m, ' / `       m + letter marks the current line; ' or ` + letter
+                 returns to it (marks last until another file opens)
   {next_change}jump to next change block
   {prev_change}jump to previous change block
   Left / Right   scroll horizontally (only while wrap is off)

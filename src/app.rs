@@ -19,6 +19,7 @@ pub use compared_pair::{
 pub use config::{
     ConfigContext, ConfigGesture, ConfigIntent, ConfigRowKind, ConfigState, ExclusionEditorState,
 };
+pub(crate) use directory_tree::MarkJump;
 pub use directory_tree::{DirectoryTreeState, FlatRow};
 pub use file_diff::FileDiffState;
 pub use help::{HelpState, HelpTopic};
@@ -156,9 +157,9 @@ pub struct App {
     install_method: crate::upgrade::InstallMethod,
     help: HelpState,
     should_quit: bool,
-    /// The first `g` of `gg` was pressed; the next key either completes the
-    /// jump to the top or is handled as itself.
-    pending_top: bool,
+    /// The first key of a two-key gesture (`gg`, `zz`, `ma`, `'a`); the next
+    /// key either completes it or is handled as itself.
+    pending_prefix: Option<crate::keymap::Prefix>,
     /// The runtime key bindings (ADR-0003), with the config's `[keys]`
     /// section applied (Issue #339).
     keymap: crate::keymap::Keymap,
@@ -228,7 +229,7 @@ impl App {
             install_method,
             help: HelpState::default(),
             should_quit: false,
-            pending_top: false,
+            pending_prefix: None,
             keymap,
         }
     }
@@ -914,14 +915,14 @@ impl App {
         &self.directory_tree
     }
 
-    /// Remember that the first `g` of `gg` was pressed.
-    pub(crate) fn set_pending_top(&mut self) {
-        self.pending_top = true;
+    /// Remember the first key of a two-key gesture.
+    pub(crate) fn set_pending_prefix(&mut self, prefix: crate::keymap::Prefix) {
+        self.pending_prefix = Some(prefix);
     }
 
-    /// Whether the previous key was the first `g` of `gg`, clearing it.
-    pub(crate) fn take_pending_top(&mut self) -> bool {
-        std::mem::take(&mut self.pending_top)
+    /// The first key of a two-key gesture the previous key started, clearing it.
+    pub(crate) fn take_pending_prefix(&mut self) -> Option<crate::keymap::Prefix> {
+        self.pending_prefix.take()
     }
 
     /// Drive the Directory Tree. Each operation leaves it consistent.

@@ -103,9 +103,10 @@ pub async fn handle_key_with_commands<B: ratatui::backend::Backend>(
 where
     B::Error: 'static,
 {
-    // `gg` spans two presses: any key after the first `g` ends the wait,
-    // and only a second `g` turns it into the jump to the top.
-    let pending_top = app.take_pending_top();
+    // A two-key gesture (`gg`, `zz`, `ma`, `'a`) spans two presses: any key
+    // after the first ends the wait, and only one that completes it is
+    // taken as part of it.
+    let pending_prefix = app.take_pending_prefix();
 
     // Confirm modal traps all input until dismissed — checked before every other
     // shortcut (including the command palette and theme toggle below) so it behaves
@@ -212,6 +213,16 @@ where
         return Ok(());
     }
 
+    if let Some(prefix) = pending_prefix {
+        if let Some(gesture) = crate::keymap::complete(prefix, &key) {
+            return run_gesture(gesture, app, terminal, commands);
+        }
+        // Esc only abandons the sequence, as in vim.
+        if key.code == KeyCode::Esc {
+            return Ok(());
+        }
+    }
+
     // Keys taken only in some states, so they stay bindable otherwise.
     match app.view_mode() {
         app::ViewMode::DirectoryTree => {
@@ -248,13 +259,7 @@ where
         app::ViewMode::FileDiff | app::ViewMode::ConfigMenu => {}
     }
 
-    let action = match app.keymap().action_for_key(app.view_mode(), &key) {
-        Some(KeyAction::Gesture(Gesture::PendingTop)) if pending_top => {
-            Some(KeyAction::Gesture(Gesture::Top))
-        }
-        action => action,
-    };
-    match action {
+    match app.keymap().action_for_key(app.view_mode(), &key) {
         Some(KeyAction::Gesture(gesture)) => run_gesture(gesture, app, terminal, commands)?,
         Some(KeyAction::Command(command)) => run_command(command, app, terminal, commands)?,
         None => {}
@@ -285,7 +290,26 @@ where
         (DirectoryTree, Gesture::HalfPageUp) => app.directory_tree_mut().half_page_up(),
         (DirectoryTree, Gesture::Top) => app.directory_tree_mut().select_first(),
         (DirectoryTree, Gesture::Bottom) => app.directory_tree_mut().select_last(),
-        (DirectoryTree | FileDiff, Gesture::PendingTop) => app.set_pending_top(),
+        (DirectoryTree, Gesture::ScrollViewDown) => app.directory_tree_mut().scroll_view_down(),
+        (DirectoryTree, Gesture::ScrollViewUp) => app.directory_tree_mut().scroll_view_up(),
+        (DirectoryTree, Gesture::AlignTop) => app.directory_tree_mut().align_selection_top(),
+        (DirectoryTree, Gesture::AlignCenter) => app.directory_tree_mut().align_selection_center(),
+        (DirectoryTree, Gesture::AlignBottom) => app.directory_tree_mut().align_selection_bottom(),
+        (DirectoryTree, Gesture::SetMark(letter)) => {
+            if app.directory_tree_mut().set_mark(letter) {
+                app.set_status(format!("Mark {letter} set"), false);
+            }
+        }
+        (DirectoryTree, Gesture::JumpToMark(letter)) => {
+            match app.directory_tree_mut().jump_to_mark(letter) {
+                app::MarkJump::Moved => {}
+                app::MarkJump::Unset => app.set_status(format!("Mark {letter} is not set"), false),
+                app::MarkJump::NotListed => {
+                    app.set_status(format!("Mark {letter} is no longer listed"), false)
+                }
+            }
+        }
+        (DirectoryTree | FileDiff, Gesture::Prefix(prefix)) => app.set_pending_prefix(prefix),
         // Space on a file row has nothing to expand.
         (DirectoryTree, Gesture::Toggle) => {
             if app.selected_row().is_some_and(|row| row.is_dir()) {
@@ -300,6 +324,23 @@ where
         (FileDiff, Gesture::HalfPageUp) => app.diff_mut().half_page_up(),
         (FileDiff, Gesture::Top) => app.diff_mut().scroll_to_top(),
         (FileDiff, Gesture::Bottom) => app.diff_mut().scroll_to_bottom(),
+        (FileDiff, Gesture::ScrollViewDown) => app.diff_mut().scroll_down(),
+        (FileDiff, Gesture::ScrollViewUp) => app.diff_mut().scroll_up(),
+        (FileDiff, Gesture::AlignTop) => app.diff_mut().align_cursor_top(),
+        (FileDiff, Gesture::AlignCenter) => app.diff_mut().align_cursor_center(),
+        (FileDiff, Gesture::AlignBottom) => app.diff_mut().align_cursor_bottom(),
+        (FileDiff, Gesture::SetMark(letter)) => {
+            if app.diff_mut().set_mark(letter) {
+                app.set_status(format!("Mark {letter} set"), false);
+            } else {
+                app.set_status("No line to mark here", false);
+            }
+        }
+        (FileDiff, Gesture::JumpToMark(letter)) => {
+            if !app.diff_mut().jump_to_mark(letter) {
+                app.set_status(format!("Mark {letter} is not set"), false);
+            }
+        }
         (FileDiff, Gesture::ScrollLeft) => app.diff_mut().h_scroll_left(),
         (FileDiff, Gesture::ScrollRight) => app.diff_mut().h_scroll_right(),
         (ConfigMenu, Gesture::MoveDown) => app.config_gesture(ConfigGesture::MoveDown),
@@ -973,6 +1014,71 @@ mod tests {
             height - 1
         );
         assert_eq!(press(KeyCode::PageUp, KeyModifiers::NONE).await, 0);
+    }
+
+    /// `m` + letter marks the selected row and `'` / `` ` `` + letter returns
+    /// to it; `zt` scrolls; Esc after a prefix only abandons it, rather than
+    /// clearing the applied filter as a lone Esc would.
+    #[tokio::test]
+    async fn test_marks_and_z_commands_through_handle_key() {
+        use crossterm::event::KeyModifiers;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut app = App::new(PathBuf::from("left"), PathBuf::from("right"));
+        app.directory_tree_mut().set_flat_rows(
+            (0..50)
+                .map(|i| crate::test_support::flat_row(&format!("f{i:02}")))
+                .collect(),
+        );
+        app.apply_filter();
+        crate::view::prepare_frame(&mut app, ratatui::layout::Rect::new(0, 0, 80, 24));
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        async fn type_keys<B: ratatui::backend::Backend>(
+            app: &mut App,
+            terminal: &mut Terminal<B>,
+            tx: &tokio::sync::mpsc::Sender<AppEvent>,
+            keys: &str,
+        ) where
+            B::Error: 'static,
+        {
+            for c in keys.chars() {
+                handle_key(
+                    KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                    app,
+                    terminal,
+                    tx.clone(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        type_keys(&mut app, &mut terminal, &tx, "jjjjjjjjjjjjjjjjjjjjma").await;
+        type_keys(&mut app, &mut terminal, &tx, "gg").await;
+        type_keys(&mut app, &mut terminal, &tx, "'a").await;
+        assert_eq!(app.directory_tree().selected_idx(), 20);
+        type_keys(&mut app, &mut terminal, &tx, "G`a").await;
+        assert_eq!(app.directory_tree().selected_idx(), 20);
+        type_keys(&mut app, &mut terminal, &tx, "zt").await;
+        assert_eq!(app.directory_tree().scroll_offset(), 15, "5-row margin");
+        type_keys(&mut app, &mut terminal, &tx, "'b").await;
+        assert_eq!(app.directory_tree().selected_idx(), 20);
+        assert_eq!(app.status_toast(), Some(("Mark b is not set", false)));
+
+        app.directory_tree_mut().set_pattern("f");
+        app.apply_filter();
+        type_keys(&mut app, &mut terminal, &tx, "m").await;
+        handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut app,
+            &mut terminal,
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            app.directory_tree().pattern(),
+            "f",
+            "Esc only abandoned `m`"
+        );
     }
 
     #[tokio::test]

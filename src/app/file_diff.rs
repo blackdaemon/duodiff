@@ -80,6 +80,10 @@ pub struct FileDiffState {
     /// Where each row starts once wrapped at `content_width`, the hunks, and
     /// the longest line; rebuilt when the rows change or wrap differently.
     index: crate::diff_view::RowIndex,
+    /// Lines remembered under a letter (`m` + letter), as a side and its
+    /// 0-based source line, so a mark keeps its line through a re-diff that
+    /// renumbers the rows. Cleared when another file pair loads.
+    marks: std::collections::HashMap<char, (Side, usize)>,
 }
 
 impl FileDiffState {
@@ -255,6 +259,7 @@ impl FileDiffState {
             }
         });
         self.undo_stack.clear();
+        self.marks.clear();
         self.recompute_rows();
     }
 
@@ -533,6 +538,77 @@ impl FileDiffState {
         self.scroll = self.max_scroll();
     }
 
+    /// The logical row the cursor is on; see [`FileDiffState::cursor`].
+    fn cursor_row(&self) -> usize {
+        self.nav_row
+            .unwrap_or_else(|| self.index.row_at(self.scroll))
+    }
+
+    /// Pin the cursor to logical row `row` and scroll so it sits `above`
+    /// physical rows below the top of the view, within the content. The pin
+    /// keeps `[` / `]` and the next `N` / `P` working from that row.
+    fn place_row(&mut self, row: usize, above: usize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let row = row.min(self.rows.len() - 1);
+        self.scroll = self
+            .index
+            .start(row)
+            .saturating_sub(above)
+            .min(self.max_scroll());
+        self.nav_row = Some(row);
+    }
+
+    /// Scroll so the cursor's row is at the top of the view (`zt`).
+    pub(crate) fn align_cursor_top(&mut self) {
+        self.place_row(self.cursor_row(), 0);
+    }
+
+    /// Scroll so the cursor's row is in the middle of the view (`zz`).
+    pub(crate) fn align_cursor_center(&mut self) {
+        self.place_row(self.cursor_row(), self.visible_height.saturating_sub(1) / 2);
+    }
+
+    /// Scroll so the cursor's row is at the bottom of the view (`zb`).
+    pub(crate) fn align_cursor_bottom(&mut self) {
+        self.place_row(self.cursor_row(), self.visible_height.saturating_sub(1));
+    }
+
+    /// Remember the cursor's line under `letter`. Returns false when the
+    /// cursor is on an omitted range, which has no line to remember.
+    pub(crate) fn set_mark(&mut self, letter: char) -> bool {
+        let Some(row) = self.rows.get(self.cursor_row()) else {
+            return false;
+        };
+        let line = match (row.left_source, row.right_source) {
+            (Some(line), _) => (Side::Left, line),
+            (None, Some(line)) => (Side::Right, line),
+            (None, None) => return false,
+        };
+        self.marks.insert(letter, line);
+        true
+    }
+
+    /// Go to the line remembered under `letter`, or the next row after it
+    /// that side still shows. Returns false when no mark has that letter.
+    pub(crate) fn jump_to_mark(&mut self, letter: char) -> bool {
+        let Some(&(side, line)) = self.marks.get(&letter) else {
+            return false;
+        };
+        let source = |row: &crate::diff_view::DiffRow| match side {
+            Side::Left => row.left_source,
+            Side::Right => row.right_source,
+        };
+        let row = self
+            .rows
+            .iter()
+            .position(|row| source(row).is_some_and(|at| at >= line))
+            .unwrap_or(self.rows.len().saturating_sub(1));
+        self.place_row(row, 0);
+        true
+    }
+
     /// Horizontal step left, when wrap is off (no-op while wrapping or at the
     /// left edge).
     pub(crate) fn h_scroll_left(&mut self) {
@@ -707,6 +783,51 @@ mod tests {
         assert_eq!(diff.scroll(), 20);
         diff.scroll_to_top();
         assert_eq!(diff.scroll(), 0);
+    }
+
+    #[test]
+    fn z_commands_place_the_cursor_row_and_pin_it() {
+        let mut diff = FileDiffState::default();
+        diff.set_rows((0..30).map(|_| equal_row("x")).collect());
+        diff.set_text_frame(10, 0);
+        diff.set_scroll(15);
+
+        diff.align_cursor_center();
+        assert_eq!(diff.scroll(), 11, "row 15 in the middle");
+        diff.align_cursor_center();
+        assert_eq!(diff.scroll(), 11, "the pinned row stays put");
+        diff.align_cursor_bottom();
+        assert_eq!(diff.scroll(), 6);
+        diff.align_cursor_top();
+        assert_eq!(diff.scroll(), 15);
+    }
+
+    /// A mark records a source line, so a re-diff that drops the rows above
+    /// it (here, collapsing to the changes) still finds the line.
+    #[test]
+    fn a_mark_returns_to_its_line_through_a_re_diff() {
+        let loaded = |text: String| crate::text::LoadedText {
+            text,
+            sha256: None,
+            line_ending: None,
+        };
+        let right = lines(40).replace("line 20\n", "changed\n");
+        let mut diff = FileDiffState::with_context(3);
+        diff.set_show_full(true);
+        diff.load(Pair::new(loaded(lines(40)), loaded(right)));
+        diff.set_text_frame(10, 0);
+        diff.set_scroll(20);
+        assert_eq!(diff.rows()[diff.cursor_row()].left_source, Some(20));
+        assert!(diff.set_mark('a'));
+
+        diff.toggle_show_full();
+        assert!(diff.jump_to_mark('a'));
+        assert_eq!(diff.rows()[diff.cursor_row()].left_source, Some(20));
+        assert!(!diff.jump_to_mark('b'));
+    }
+
+    fn lines(n: usize) -> String {
+        (0..n).map(|i| format!("line {i}\n")).collect()
     }
 
     #[test]
