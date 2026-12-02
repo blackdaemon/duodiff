@@ -37,6 +37,29 @@ fn hunk_side_line_range(
     }
 }
 
+/// Where a hunk that has no lines on `dest` goes in the `dest` file: the
+/// source side's first line index, shifted by how far the two sides' line
+/// numbering has drifted over the rows before the hunk. Using the source index
+/// alone lands the insertion early or late once an earlier hunk changed the two
+/// sides by different line counts. Omitted gaps carry no source index and hold
+/// equal lines, so they add nothing to the drift.
+fn insertion_point(
+    indices: &[(Option<usize>, Option<usize>)],
+    hunk_start: usize,
+    source_start: usize,
+    dest: Side,
+) -> usize {
+    let drift: isize = indices[..hunk_start]
+        .iter()
+        .map(|(left, right)| right.is_some() as isize - left.is_some() as isize)
+        .sum();
+    let drift = match dest {
+        Side::Left => -drift,
+        Side::Right => drift,
+    };
+    source_start.saturating_add_signed(drift)
+}
+
 fn extract_hunk_lines(
     diff_rows: &[DiffRow],
     row_range: std::ops::Range<usize>,
@@ -113,11 +136,12 @@ pub fn stage_hunk_copy(
 
     let changed = match direction {
         HunkCopyDirection::LeftToRight => {
-            let source = extract_hunk_lines(diff_rows, row_range, Side::Left);
             let dest = right_range.unwrap_or_else(|| {
-                let pos = left_range.as_ref().map(|r| r.start).unwrap_or(0);
+                let start = left_range.as_ref().map_or(0, |r| r.start);
+                let pos = insertion_point(&indices, row_range.start, start, Side::Right);
                 pos..pos
             });
+            let source = extract_hunk_lines(diff_rows, row_range, Side::Left);
             let before = right.clone();
             splice_buffer(right, dest, source);
             if pure_newline_diff {
@@ -128,11 +152,12 @@ pub fn stage_hunk_copy(
             *right != before
         }
         HunkCopyDirection::RightToLeft => {
-            let source = extract_hunk_lines(diff_rows, row_range, Side::Right);
             let dest = left_range.unwrap_or_else(|| {
-                let pos = right_range.as_ref().map(|r| r.start).unwrap_or(0);
+                let start = right_range.as_ref().map_or(0, |r| r.start);
+                let pos = insertion_point(&indices, row_range.start, start, Side::Left);
                 pos..pos
             });
+            let source = extract_hunk_lines(diff_rows, row_range, Side::Right);
             let before = left.clone();
             splice_buffer(left, dest, source);
             if pure_newline_diff {
@@ -349,6 +374,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(right.to_text(), "only\n");
+    }
+
+    /// A pure insertion lands at the destination's own line position. An
+    /// earlier hunk that changed the two sides by different line counts
+    /// shifts the source's numbering, so the source's line index is the
+    /// wrong place to insert at.
+    #[test]
+    fn test_stage_hunk_copy_inserts_at_destination_position_after_uneven_hunk() {
+        // Hunk 0: left has two lines where right has one.
+        // Hunk 1: right alone has "new" between "b" and "c".
+        let left_text = "a\nx1\nx2\nb\nc\n";
+        let right_text = "a\ny\nb\nnew\nc\n";
+
+        for full_context in [true, false] {
+            let mut left = TextBuffer::from_text(left_text);
+            let mut right = TextBuffer::from_text(right_text);
+            let rows = compare_texts(left_text, right_text, full_context, 1);
+            assert_eq!(diff_hunk_row_ranges(&rows).len(), 2);
+            stage_hunk_copy(
+                &mut left,
+                &mut right,
+                &rows,
+                1,
+                HunkCopyDirection::RightToLeft,
+            )
+            .unwrap();
+            assert_eq!(left.to_text(), "a\nx1\nx2\nb\nnew\nc\n");
+
+            // The mirror: left alone has "new"; copying it into right must
+            // follow right's numbering, which the uneven first hunk shifted.
+            let mut left = TextBuffer::from_text(right_text);
+            let mut right = TextBuffer::from_text(left_text);
+            let rows = compare_texts(right_text, left_text, full_context, 1);
+            stage_hunk_copy(
+                &mut left,
+                &mut right,
+                &rows,
+                1,
+                HunkCopyDirection::LeftToRight,
+            )
+            .unwrap();
+            assert_eq!(right.to_text(), "a\nx1\nx2\nb\nnew\nc\n");
+        }
     }
 
     /// Issue #241: staging the later hunk in a collapsed view splices the
