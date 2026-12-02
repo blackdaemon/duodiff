@@ -103,6 +103,10 @@ pub async fn handle_key_with_commands<B: ratatui::backend::Backend>(
 where
     B::Error: 'static,
 {
+    // `gg` spans two presses: any key after the first `g` ends the wait,
+    // and only a second `g` turns it into the jump to the top.
+    let pending_top = app.take_pending_top();
+
     // Confirm modal traps all input until dismissed — checked before every other
     // shortcut (including the command palette and theme toggle below) so it behaves
     // identically regardless of which ViewMode it was opened from. Mirrors
@@ -244,7 +248,13 @@ where
         app::ViewMode::FileDiff | app::ViewMode::ConfigMenu => {}
     }
 
-    match app.keymap().action_for_key(app.view_mode(), &key) {
+    let action = match app.keymap().action_for_key(app.view_mode(), &key) {
+        Some(KeyAction::Gesture(Gesture::PendingTop)) if pending_top => {
+            Some(KeyAction::Gesture(Gesture::Top))
+        }
+        action => action,
+    };
+    match action {
         Some(KeyAction::Gesture(gesture)) => run_gesture(gesture, app, terminal, commands)?,
         Some(KeyAction::Command(command)) => run_command(command, app, terminal, commands)?,
         None => {}
@@ -271,6 +281,11 @@ where
         (DirectoryTree, Gesture::MoveUp) => app.directory_tree_mut().select_prev(),
         (DirectoryTree, Gesture::PageDown) => app.directory_tree_mut().page_down(),
         (DirectoryTree, Gesture::PageUp) => app.directory_tree_mut().page_up(),
+        (DirectoryTree, Gesture::HalfPageDown) => app.directory_tree_mut().half_page_down(),
+        (DirectoryTree, Gesture::HalfPageUp) => app.directory_tree_mut().half_page_up(),
+        (DirectoryTree, Gesture::Top) => app.directory_tree_mut().select_first(),
+        (DirectoryTree, Gesture::Bottom) => app.directory_tree_mut().select_last(),
+        (DirectoryTree | FileDiff, Gesture::PendingTop) => app.set_pending_top(),
         // Space on a file row has nothing to expand.
         (DirectoryTree, Gesture::Toggle) => {
             if app.selected_row().is_some_and(|row| row.is_dir()) {
@@ -281,6 +296,10 @@ where
         (FileDiff, Gesture::MoveUp) => app.diff_mut().scroll_up(),
         (FileDiff, Gesture::PageDown) => app.diff_mut().page_down(),
         (FileDiff, Gesture::PageUp) => app.diff_mut().page_up(),
+        (FileDiff, Gesture::HalfPageDown) => app.diff_mut().half_page_down(),
+        (FileDiff, Gesture::HalfPageUp) => app.diff_mut().half_page_up(),
+        (FileDiff, Gesture::Top) => app.diff_mut().scroll_to_top(),
+        (FileDiff, Gesture::Bottom) => app.diff_mut().scroll_to_bottom(),
         (FileDiff, Gesture::ScrollLeft) => app.diff_mut().h_scroll_left(),
         (FileDiff, Gesture::ScrollRight) => app.diff_mut().h_scroll_right(),
         (ConfigMenu, Gesture::MoveDown) => app.config_gesture(ConfigGesture::MoveDown),
@@ -901,6 +920,59 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(app.view_mode(), app::ViewMode::DirectoryTree);
+    }
+
+    /// `gg` / `G`, `Home` / `End`, `Ctrl+d` / `Ctrl+u`, and `PageDown` move
+    /// the Directory Tree selection; a `g` followed by another key is not a
+    /// jump to the top.
+    #[tokio::test]
+    async fn test_vim_and_paging_keys_move_the_tree_selection() {
+        use crossterm::event::KeyModifiers;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut app = App::new(PathBuf::from("left"), PathBuf::from("right"));
+        app.directory_tree_mut().set_flat_rows(
+            (0..50)
+                .map(|i| crate::test_support::flat_row(&format!("f{i:02}")))
+                .collect(),
+        );
+        app.apply_filter();
+        crate::view::prepare_frame(&mut app, ratatui::layout::Rect::new(0, 0, 80, 24));
+        let height = app.directory_tree().visible_height();
+        assert!(height > 4, "{height}");
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let mut press = async |code: KeyCode, modifiers: KeyModifiers| {
+            handle_key(
+                KeyEvent::new(code, modifiers),
+                &mut app,
+                &mut terminal,
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+            app.directory_tree().selected_idx()
+        };
+
+        assert_eq!(press(KeyCode::Char('G'), KeyModifiers::SHIFT).await, 49);
+        assert_eq!(press(KeyCode::Char('g'), KeyModifiers::NONE).await, 49);
+        assert_eq!(press(KeyCode::Char('k'), KeyModifiers::NONE).await, 48);
+        assert_eq!(
+            press(KeyCode::Char('g'), KeyModifiers::NONE).await,
+            48,
+            "a `g` that `k` interrupted does not complete `gg`"
+        );
+        assert_eq!(press(KeyCode::Char('g'), KeyModifiers::NONE).await, 0);
+        assert_eq!(press(KeyCode::End, KeyModifiers::NONE).await, 49);
+        assert_eq!(press(KeyCode::Home, KeyModifiers::NONE).await, 0);
+        assert_eq!(
+            press(KeyCode::Char('d'), KeyModifiers::CONTROL).await,
+            height / 2
+        );
+        assert_eq!(press(KeyCode::Char('u'), KeyModifiers::CONTROL).await, 0);
+        assert_eq!(
+            press(KeyCode::PageDown, KeyModifiers::NONE).await,
+            height - 1
+        );
+        assert_eq!(press(KeyCode::PageUp, KeyModifiers::NONE).await, 0);
     }
 
     #[tokio::test]
@@ -2161,10 +2233,10 @@ mod tests {
     }
 
     /// Issue #233: with a filter applied, `Esc` is the natural "cancel / clear"
-    /// gesture, so it must clear the filter instead of quitting the app outright.
-    /// With nothing left to dismiss it still quits.
+    /// gesture, so it must clear the filter. With nothing left to dismiss it
+    /// does nothing: only `q` quits the Directory Tree.
     #[tokio::test]
-    async fn test_esc_clears_an_applied_filter_before_it_quits() {
+    async fn test_esc_clears_an_applied_filter_and_never_quits() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
 
@@ -2205,14 +2277,11 @@ mod tests {
         );
         assert!(!app.directory_tree().diffs_only());
 
-        // Nothing left to dismiss — Esc falls through to quit.
+        // Nothing left to dismiss — Esc still does not quit.
         handle_key(esc, &mut app, &mut terminal, tx.clone())
             .await
             .unwrap();
-        assert!(
-            app.should_quit(),
-            "Esc must request quit once nothing remains"
-        );
+        assert!(!app.should_quit(), "Esc must not quit the Directory Tree");
 
         // `q` is unlayered: it quits even with a filter applied.
         let mut app = App::new(PathBuf::from("left"), PathBuf::from("right"));

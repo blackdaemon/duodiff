@@ -127,6 +127,10 @@ pub struct DirectoryTreeState {
     scroll_offset: usize,
     /// Content rows the last frame showed, set by [`crate::view::prepare_frame`].
     visible_height: usize,
+    /// Rows kept visible above and below the cursor while it moves, like
+    /// vim's `scrolloff` (`AppSettings::scrolloff`). 0 lets the cursor reach
+    /// the viewport's edge.
+    scrolloff: usize,
     last_click_idx: Option<usize>,
     last_click_time: Option<std::time::Instant>,
 }
@@ -145,6 +149,12 @@ impl DirectoryTreeState {
     /// The row under the cursor, if any.
     pub(crate) fn selected_row(&self) -> Option<&FlatRow> {
         self.rows.get(self.selected_idx)
+    }
+
+    /// Keep `scrolloff` rows visible around the cursor from now on.
+    pub(crate) fn set_scrolloff(&mut self, scrolloff: usize) {
+        self.scrolloff = scrolloff;
+        self.adjust_scroll(self.visible_height);
     }
 
     /// Put the cursor back at the top, as an emptied list does.
@@ -201,6 +211,38 @@ impl DirectoryTreeState {
         self.adjust_scroll(self.visible_height);
     }
 
+    /// Move the cursor down by half a page (`Ctrl+d`), then keep it on screen.
+    pub(crate) fn half_page_down(&mut self) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let max_idx = self.rows.len() - 1;
+        self.selected_idx = (self.selected_idx + self.half_page_step()).min(max_idx);
+        self.adjust_scroll(self.visible_height);
+    }
+
+    /// Move the cursor up by half a page (`Ctrl+u`), then keep it on screen.
+    pub(crate) fn half_page_up(&mut self) {
+        self.selected_idx = self.selected_idx.saturating_sub(self.half_page_step());
+        self.adjust_scroll(self.visible_height);
+    }
+
+    fn half_page_step(&self) -> usize {
+        (self.visible_height / 2).max(1)
+    }
+
+    /// Move the cursor to the first row (`Home` / `gg`).
+    pub(crate) fn select_first(&mut self) {
+        self.selected_idx = 0;
+        self.adjust_scroll(self.visible_height);
+    }
+
+    /// Move the cursor to the last row (`End` / `G`).
+    pub(crate) fn select_last(&mut self) {
+        self.selected_idx = self.rows.len().saturating_sub(1);
+        self.adjust_scroll(self.visible_height);
+    }
+
     /// Content rows the last frame showed.
     pub(crate) fn visible_height(&self) -> usize {
         self.visible_height
@@ -213,15 +255,24 @@ impl DirectoryTreeState {
     }
 
     /// Scroll the minimum needed to keep the cursor inside a `visible_height`
-    /// -tall viewport.
+    /// -tall viewport, with `scrolloff` rows around it where the list allows.
+    ///
+    /// The margin shrinks to fit a short viewport, as in vim, so the cursor
+    /// can still reach every row. Near the end of the list the margin never
+    /// scrolls past the last row, leaving blank rows below it.
     pub(crate) fn adjust_scroll(&mut self, visible_height: usize) {
         if visible_height == 0 {
             return;
         }
-        if self.selected_idx < self.scroll_offset {
-            self.scroll_offset = self.selected_idx;
-        } else if self.selected_idx >= self.scroll_offset + visible_height {
-            self.scroll_offset = self.selected_idx - visible_height + 1;
+        let margin = self.scrolloff.min((visible_height - 1) / 2);
+        let selected = self.selected_idx;
+        if selected < self.scroll_offset + margin {
+            self.scroll_offset = selected.saturating_sub(margin);
+        } else if selected + margin >= self.scroll_offset + visible_height {
+            let needed = selected + 1 - visible_height.min(selected + 1);
+            let with_margin = selected + margin + 1 - visible_height.min(selected + margin + 1);
+            let last_full = self.rows.len().saturating_sub(visible_height);
+            self.scroll_offset = with_margin.min(last_full).max(needed);
         }
     }
 
@@ -1251,6 +1302,80 @@ mod tests {
         // expand dir again
         tree.expand_selected();
         assert_eq!(tree.flat_rows().len(), 2);
+    }
+
+    /// A tree of `n` file rows with a `height`-row viewport and `scrolloff`.
+    fn listed(n: usize, height: usize, scrolloff: usize) -> DirectoryTreeState {
+        let mut tree = DirectoryTreeState::default();
+        tree.set_flat_rows((0..n).map(|i| flat_row(&format!("f{i}"))).collect());
+        tree.refresh_for_test(false);
+        tree.set_visible_height(height);
+        tree.set_scrolloff(scrolloff);
+        tree
+    }
+
+    /// Moving down keeps `scrolloff` rows below the cursor until the list
+    /// runs out; moving up keeps them above it.
+    #[test]
+    fn scrolloff_keeps_rows_around_the_cursor() {
+        let mut tree = listed(30, 10, 3);
+        for _ in 0..6 {
+            tree.select_next();
+            tree.adjust_scroll(10);
+        }
+        assert_eq!(tree.scroll_offset(), 0, "row 6 still has 3 rows below it");
+        tree.select_next();
+        tree.adjust_scroll(10);
+        assert_eq!(tree.scroll_offset(), 1, "row 7 scrolls to keep 3 below");
+
+        tree.select_last();
+        assert_eq!(tree.selected_idx(), 29);
+        assert_eq!(tree.scroll_offset(), 20, "never past the last full page");
+
+        for _ in 0..7 {
+            tree.select_prev();
+            tree.adjust_scroll(10);
+        }
+        assert_eq!(tree.selected_idx(), 22);
+        assert_eq!(tree.scroll_offset(), 19, "3 rows stay above row 22");
+    }
+
+    /// A viewport too short for the margin on both sides, such as a tree
+    /// sharing the screen with another panel, shrinks the margin so every
+    /// row stays reachable.
+    #[test]
+    fn scrolloff_shrinks_to_fit_a_short_viewport() {
+        let mut tree = listed(30, 4, 5);
+        tree.set_selected_idx(10);
+        tree.adjust_scroll(4);
+        // margin = (4 - 1) / 2 = 1: row 10 has one row below it.
+        assert_eq!(tree.scroll_offset(), 8);
+        tree.select_first();
+        assert_eq!(tree.scroll_offset(), 0);
+    }
+
+    #[test]
+    fn half_page_moves_by_half_the_viewport_and_stops_at_the_ends() {
+        let mut tree = listed(30, 10, 0);
+        tree.half_page_down();
+        assert_eq!(tree.selected_idx(), 5);
+        tree.set_selected_idx(27);
+        tree.half_page_down();
+        assert_eq!(tree.selected_idx(), 29);
+        tree.half_page_up();
+        assert_eq!(tree.selected_idx(), 24);
+        tree.set_selected_idx(2);
+        tree.half_page_up();
+        assert_eq!(tree.selected_idx(), 0);
+    }
+
+    #[test]
+    fn first_and_last_do_nothing_on_an_empty_list() {
+        let mut tree = listed(0, 10, 5);
+        tree.select_last();
+        assert_eq!(tree.selected_idx(), 0);
+        tree.select_first();
+        assert_eq!(tree.selected_idx(), 0);
     }
 
     #[test]

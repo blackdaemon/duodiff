@@ -51,8 +51,11 @@ Each pane's bottom border shows the selected row as `n/N` among currently visibl
 | --- | --- |
 | `j` / `Down` | Move selection down |
 | `k` / `Up` | Move selection up |
-| `Ctrl+f` | Page selection down (about one screen) |
-| `Ctrl+b` | Page selection up (about one screen) |
+| `Ctrl+f` / `PageDown` | Page selection down (about one screen) |
+| `Ctrl+b` / `PageUp` | Page selection up (about one screen) |
+| `Ctrl+d` / `Ctrl+u` | Move selection down / up by half a screen |
+| `gg` / `Home` | Select the first row |
+| `G` / `End` | Select the last row |
 | `h` / `Left` | Collapse selected directory |
 | `l` / `Right` | Expand selected directory |
 | `Space` | Toggle directory expansion (collapse if expanded, expand if collapsed) |
@@ -61,6 +64,8 @@ Each pane's bottom border shows the selected row as `n/N` among currently visibl
 | `N` / `Alt+Down` | Jump to the next difference in tree order, expanding the directories above it, and wrap around at the end. A stop is an entry the diffs-only filter keeps, except a directory present on both sides (its `≠` only repeats its children's); a one-sided directory is one stop, not one per entry inside it. Unverified (`≈`) rows are not stops. While a filter is applied, the jump stays within the listed rows. |
 | `P` / `Alt+Up` | Jump to the previous difference, the same way. |
 | `Tab` | Switch focus between the Left and Right panes |
+
+The selection keeps `scrolloff` rows (default 5) visible above and below it as it moves; see [Configuration](CONFIGURATION.md).
 | `1` | Focus the Left pane directly |
 | `2` | Focus the Right pane directly |
 
@@ -81,7 +86,7 @@ Symlink policy: directory scans **do not follow** symlinks (they appear as leaf 
 | `r` | **Manual Re-scan**: Force a manual re-scan of the comparison directories. |
 | `s` | **Swap Directories**: Swap the left and right comparison directories and trigger a re-scan; the selection stays on the same row through it. |
 | `q` | **Quit**: Exit the application. |
-| `Esc` | **Clear Filter / Quit**: With a filter applied (pattern or diffs-only), clear it and restore the full tree. Only when there is nothing left to dismiss does `Esc` quit. |
+| `Esc` | **Clear Filter**: With a filter applied (pattern or diffs-only), clear it and restore the full tree. `Esc` never quits; only `q` does. |
 | `?` | **Help**: Open the Help screen (opens on the Directory Tree topic). |
 
 ---
@@ -100,8 +105,11 @@ The built-in viewer only accepts UTF-8 text files up to **10 MiB** per side. B
 | --- | --- |
 | `j` / `Down` | Scroll diff content down by one line |
 | `k` / `Up` | Scroll diff content up by one line |
-| `Ctrl+f` | Page scroll diff content down (about one screen) |
-| `Ctrl+b` | Page scroll diff content up (about one screen) |
+| `Ctrl+f` / `PageDown` | Page scroll diff content down (about one screen) |
+| `Ctrl+b` / `PageUp` | Page scroll diff content up (about one screen) |
+| `Ctrl+d` / `Ctrl+u` | Scroll diff content down / up by half a screen |
+| `gg` / `Home` | Scroll to the top |
+| `G` / `End` | Scroll to the bottom |
 | `Left` / `Right` | Scroll diff content horizontally (only when line wrap is disabled) |
 | `N` / `Alt+Down` | Jump to the next change block (skips unchanged lines) |
 | `P` / `Alt+Up` | Jump to the previous change block (skips unchanged lines) |
@@ -156,7 +164,7 @@ In **Global exclusions**, `a` adds, `Enter` edits, `d` deletes, `r` restores the
 | `Esc` *(In Filter Input)* | Cancel filter editing and revert to previous pattern. |
 | `Enter` *(In Filter Input)* | Commit and apply the filter pattern to the tree view. |
 | `Backspace` *(With committed filter)* | Pressing `Backspace` when the filter is not active clears the committed filter pattern. |
-| `Esc` *(With committed filter)* | Pressing `Esc` when the filter is not active clears the committed filter instead of quitting. |
+| `Esc` *(With committed filter)* | Pressing `Esc` when the filter is not active clears the committed filter. |
 
 ---
 

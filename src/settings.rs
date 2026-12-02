@@ -192,6 +192,10 @@ pub struct AppSettings {
     /// Unchanged context lines kept around each change in the diff view when not
     /// showing the full file (`FileDiffState::show_full`). Adjustable from the Config screen.
     pub diff_context: usize,
+    /// Rows kept visible above and below the Directory Tree cursor as it
+    /// moves, like vim's `scrolloff`. Default 5; 0 lets the cursor reach the
+    /// edge. Read at startup.
+    pub scrolloff: usize,
     /// Persisted scan mode. Missing in older config files, which `#[serde(default)]`
     /// resolves to `Fast` — the built-in default — with no explicit migration.
     pub scan_mode: ScanMode,
@@ -217,6 +221,7 @@ impl Default for AppSettings {
             mouse: true,
             theme: ThemeChoice::Dark,
             diff_context: 3,
+            scrolloff: 5,
             scan_mode: ScanMode::Fast,
             global_exclusions: vec![
                 ".git/".to_string(),
@@ -867,6 +872,7 @@ mod tests {
             mouse: false,
             theme: ThemeChoice::Dark,
             diff_context: 3,
+            scrolloff: 5,
             scan_mode: ScanMode::Fast,
             global_exclusions: AppSettings::default().global_exclusions,
             respect_gitignore: true,
@@ -899,6 +905,7 @@ mod tests {
             mouse: true,
             theme: crate::theme::ThemeChoice::Light,
             diff_context: 3,
+            scrolloff: 5,
             scan_mode: ScanMode::Fast,
             global_exclusions: AppSettings::default().global_exclusions,
             respect_gitignore: true,
@@ -923,6 +930,7 @@ mod tests {
             mouse: true,
             theme: ThemeChoice::Dark,
             diff_context: 10,
+            scrolloff: 5,
             scan_mode: ScanMode::Fast,
             global_exclusions: AppSettings::default().global_exclusions,
             respect_gitignore: true,
@@ -971,6 +979,7 @@ mod tests {
             mouse: true,
             theme: ThemeChoice::Dark,
             diff_context: 3,
+            scrolloff: 5,
             scan_mode: ScanMode::Precise,
             global_exclusions: AppSettings::default().global_exclusions,
             respect_gitignore: true,

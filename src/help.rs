@@ -96,8 +96,14 @@ pub fn topic_lines(
 Navigation
   j / Down       move selection down
   k / Up         move selection up
-  Ctrl+f         page selection down (about one screen)
-  Ctrl+b         page selection up (about one screen)
+  Ctrl+f / PageDown
+                 page selection down (about one screen)
+  Ctrl+b / PageUp
+                 page selection up (about one screen)
+  Ctrl+d / Ctrl+u
+                 move selection down / up half a screen
+  gg / Home      select the first row
+  G / End        select the last row
   {collapse}collapse the selected directory
   {expand}expand the selected directory
   Space          toggle expand/collapse
@@ -144,7 +150,7 @@ Actions
                  into the query (Ctrl+f: toggle diffs-only,
                  Enter: apply, Esc: cancel)
   {help}show this help
-  Esc            clear the applied filter, or quit when none is applied
+  Esc            clear the applied filter (Esc never quits)
   {quit}quit",
             collapse = help_line_key(keymap, Command::Collapse),
             expand = help_line_key(keymap, Command::Expand),
@@ -204,8 +210,14 @@ Actions
                  you cannot write) refuses [ / ] / s / L / R into it
   j / Down       scroll down one line
   k / Up         scroll up one line
-  Ctrl+f         page scroll down (about one screen)
-  Ctrl+b         page scroll up (about one screen)
+  Ctrl+f / PageDown
+                 page scroll down (about one screen)
+  Ctrl+b / PageUp
+                 page scroll up (about one screen)
+  Ctrl+d / Ctrl+u
+                 scroll down / up half a screen
+  gg / Home      scroll to the top
+  G / End        scroll to the bottom
   {next_change}jump to next change block
   {prev_change}jump to previous change block
   Left / Right   scroll horizontally (only while wrap is off)
@@ -322,7 +334,7 @@ Actions
                  Up/Down to select, Enter to run, Esc or Ctrl+p to close
   {help}show this help
   {quit_or_back}quit (or back, on any sub-screen); in the Directory Tree
-                 Esc clears an applied filter before it will quit
+                 Esc clears an applied filter and never quits
   {toggle_theme}toggle light/dark theme (persists across restart)
   Tab            (inside Help) open the topic index list
   {jump}(inside Help) jump straight to a topic
@@ -390,6 +402,12 @@ mod tests {
             let cell = text.trim_start().split("  ").next().unwrap_or_default();
             for key in cell.split(" / ").flat_map(|part| part.split(", ")) {
                 let key = key.trim();
+                // A doubled letter (`gg`) is one key pressed twice.
+                if let [a, b] = key.as_bytes() {
+                    if a == b && a.is_ascii_alphabetic() {
+                        keys.push((*a as char).to_string());
+                    }
+                }
                 match key.split_once('-') {
                     Some((from, to)) if from.len() == 1 && to.len() == 1 => {
                         let (from, to) = (from.as_bytes()[0], to.as_bytes()[0]);

@@ -156,6 +156,9 @@ pub struct App {
     install_method: crate::upgrade::InstallMethod,
     help: HelpState,
     should_quit: bool,
+    /// The first `g` of `gg` was pressed; the next key either completes the
+    /// jump to the top or is handled as itself.
+    pending_top: bool,
     /// The runtime key bindings (ADR-0003), with the config's `[keys]`
     /// section applied (Issue #339).
     keymap: crate::keymap::Keymap,
@@ -188,6 +191,7 @@ impl App {
             update_check_store,
             ..
         } = startup;
+        let scrolloff = settings.scrolloff;
 
         Self {
             roots: Pair::new(
@@ -212,7 +216,11 @@ impl App {
             palette: PaletteState::default(),
             confirm_modal: None,
             status_message,
-            directory_tree: DirectoryTreeState::default(),
+            directory_tree: {
+                let mut tree = DirectoryTreeState::default();
+                tree.set_scrolloff(scrolloff);
+                tree
+            },
             // A session starts on the left pane.
             active_side: Side::Left,
             update_available,
@@ -220,6 +228,7 @@ impl App {
             install_method,
             help: HelpState::default(),
             should_quit: false,
+            pending_top: false,
             keymap,
         }
     }
@@ -903,6 +912,16 @@ impl App {
     /// The Directory Tree: its tree, expand state, rows, filter, and cursor.
     pub(crate) fn directory_tree(&self) -> &DirectoryTreeState {
         &self.directory_tree
+    }
+
+    /// Remember that the first `g` of `gg` was pressed.
+    pub(crate) fn set_pending_top(&mut self) {
+        self.pending_top = true;
+    }
+
+    /// Whether the previous key was the first `g` of `gg`, clearing it.
+    pub(crate) fn take_pending_top(&mut self) -> bool {
+        std::mem::take(&mut self.pending_top)
     }
 
     /// Drive the Directory Tree. Each operation leaves it consistent.
@@ -3895,10 +3914,11 @@ mod tests {
 
         crate::view::prepare_frame(&mut app, Rect::new(0, 0, 80, 24));
         assert_eq!(app.directory_tree().visible_height(), 20);
+        // The default scrolloff keeps 5 rows below row 30: 30 + 5 + 1 - 20.
         assert_eq!(
             app.directory_tree().scroll_offset(),
-            11,
-            "selection scrolled into view"
+            16,
+            "selection scrolled into view with its scrolloff margin"
         );
     }
 }
