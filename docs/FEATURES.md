@@ -27,14 +27,14 @@ responsive on large trees. Each pane's bottom border shows the selected row as
 ## Scan modes
 
 - **Fast** (default) compares size and modification time.
-- **Precise** compares a streaming SHA-256 of the contents.
+- **Precise** compares the contents byte by byte.
 
 The choice persists. `--scan-mode <fast|precise>` overrides it for one session
 without writing the config file.
 
 `≈` is the honest answer when the bytes were not compared: in Fast mode the
-sizes match but the timestamps differ; in Precise mode a side could not be read
-or hashed. Switching to Precise mode resolves it.
+sizes match but the timestamps differ; in Precise mode a side could not be
+read. Switching to Precise mode resolves it.
 
 ## File Diff
 
