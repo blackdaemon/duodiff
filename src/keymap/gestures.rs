@@ -8,7 +8,7 @@
 //! applied, Help's `Enter` and `Tab` — stay in the adapter and stay bindable.
 
 use crate::app::ViewMode;
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// A navigation intent the keyboard adapter carries out on the current screen.
 /// Not a Command: it has no Palette entry and cannot be remapped (ADR-0003).
@@ -24,8 +24,21 @@ pub enum Gesture {
     Top,
     /// The last row (`End` / `G`).
     Bottom,
-    /// The first `g` of `gg`: the next key decides whether it goes to the top.
-    PendingTop,
+    /// Scroll the view one row (`Ctrl+e` / `Ctrl+y`), leaving the
+    /// selection where it is unless it would leave the screen.
+    ScrollViewDown,
+    ScrollViewUp,
+    /// Scroll so the selection sits at the top (`zt`), the middle (`zz`), or
+    /// the bottom (`zb`) of the view.
+    AlignTop,
+    AlignCenter,
+    AlignBottom,
+    /// Remember the selection under a letter (`m` + letter).
+    SetMark(char),
+    /// Go back to a remembered selection (`'` or `` ` `` + letter).
+    JumpToMark(char),
+    /// The first key of a two-key sequence; [`complete`] reads the second.
+    Prefix(Prefix),
     ScrollLeft,
     ScrollRight,
     /// Expand or collapse the selected directory.
@@ -37,6 +50,42 @@ pub enum Gesture {
     /// Open the Help topic at this index.
     SelectTopic(usize),
     OpenPalette,
+}
+
+/// The first key of a two-key gesture, waiting for the second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prefix {
+    /// `g`, of `gg`.
+    G,
+    /// `z`, of `zz` / `zt` / `zb`.
+    Z,
+    /// `m`, waiting for a mark's letter.
+    SetMark,
+    /// `'` or `` ` ``, waiting for a mark's letter.
+    JumpToMark,
+}
+
+/// The gesture `prefix` followed by `key` makes, if any. A key that does not
+/// complete it is the caller's to handle as itself.
+pub fn complete(prefix: Prefix, key: &KeyEvent) -> Option<Gesture> {
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return None;
+    }
+    let KeyCode::Char(c) = key.code else {
+        return None;
+    };
+    match (prefix, c) {
+        (Prefix::G, 'g') => Some(Gesture::Top),
+        (Prefix::Z, 'z') => Some(Gesture::AlignCenter),
+        (Prefix::Z, 't') => Some(Gesture::AlignTop),
+        (Prefix::Z, 'b') => Some(Gesture::AlignBottom),
+        (Prefix::SetMark, c) if c.is_ascii_alphabetic() => Some(Gesture::SetMark(c)),
+        (Prefix::JumpToMark, c) if c.is_ascii_alphabetic() => Some(Gesture::JumpToMark(c)),
+        _ => None,
+    }
 }
 
 /// Which modifiers a gesture's key still answers with.
@@ -118,8 +167,14 @@ const TABLE: &[Entry] = &[
     entry(TREE, Char('u'), Ctrl, G::HalfPageUp),
     entry(TREE, Home, Any, G::Top),
     entry(TREE, End, Any, G::Bottom),
-    entry(TREE, Char('g'), NoCtrl, G::PendingTop),
+    entry(TREE, Char('g'), NoCtrl, G::Prefix(Prefix::G)),
     entry(TREE, Char('G'), NoCtrl, G::Bottom),
+    entry(TREE, Char('e'), Ctrl, G::ScrollViewDown),
+    entry(TREE, Char('y'), Ctrl, G::ScrollViewUp),
+    entry(TREE, Char('z'), NoCtrl, G::Prefix(Prefix::Z)),
+    entry(TREE, Char('m'), NoCtrl, G::Prefix(Prefix::SetMark)),
+    entry(TREE, Char('\''), NoCtrl, G::Prefix(Prefix::JumpToMark)),
+    entry(TREE, Char('`'), NoCtrl, G::Prefix(Prefix::JumpToMark)),
     entry(TREE, Char(' '), Any, G::Toggle),
     entry(DIFF, Char('j'), Any, G::MoveDown),
     entry(DIFF, Down, NoAlt, G::MoveDown),
@@ -133,8 +188,14 @@ const TABLE: &[Entry] = &[
     entry(DIFF, Char('u'), Ctrl, G::HalfPageUp),
     entry(DIFF, Home, Any, G::Top),
     entry(DIFF, End, Any, G::Bottom),
-    entry(DIFF, Char('g'), NoCtrl, G::PendingTop),
+    entry(DIFF, Char('g'), NoCtrl, G::Prefix(Prefix::G)),
     entry(DIFF, Char('G'), NoCtrl, G::Bottom),
+    entry(DIFF, Char('e'), Ctrl, G::ScrollViewDown),
+    entry(DIFF, Char('y'), Ctrl, G::ScrollViewUp),
+    entry(DIFF, Char('z'), NoCtrl, G::Prefix(Prefix::Z)),
+    entry(DIFF, Char('m'), NoCtrl, G::Prefix(Prefix::SetMark)),
+    entry(DIFF, Char('\''), NoCtrl, G::Prefix(Prefix::JumpToMark)),
+    entry(DIFF, Char('`'), NoCtrl, G::Prefix(Prefix::JumpToMark)),
     entry(DIFF, Left, Any, G::ScrollLeft),
     entry(DIFF, Right, Any, G::ScrollRight),
     entry(CONFIG, Char('j'), Any, G::MoveDown),
@@ -191,7 +252,6 @@ pub(crate) fn shown_keys() -> impl Iterator<Item = (Option<ViewMode>, String)> {
 mod tests {
     use super::*;
     use crate::keymap::{KeyAction, Keymap};
-    use crossterm::event::KeyEvent;
 
     const SCREENS: [ViewMode; 4] = [
         ViewMode::DirectoryTree,
@@ -236,6 +296,9 @@ mod tests {
     #[test]
     fn the_configuration_guide_lists_every_gesture_key() {
         let guide = include_str!("../../docs/CONFIGURATION.md");
+        // The backtick key is written ``` `` ` `` ``` in Markdown; name it so
+        // the split on backticks below sees it as one key.
+        let guide = guide.replace("`` ` ``", "`BACKTICK`");
         let table = guide
             .split("### Keys that cannot be bound")
             .nth(1)
@@ -256,9 +319,10 @@ mod tests {
             };
             let keys: Vec<&str> = cells[1].split('`').skip(1).step_by(2).collect();
             for (i, key) in keys.iter().enumerate() {
+                let key = if *key == "BACKTICK" { "`" } else { key };
                 listed.push((screen, key.to_string()));
                 // "`1` … `6`" names the digits in between.
-                if cells[1].contains(&format!("`{key}` … ")) {
+                if key != "`" && cells[1].contains(&format!("`{key}` … ")) {
                     let (from, to) = (key.as_bytes()[0], keys[i + 1].as_bytes()[0]);
                     listed.extend((from + 1..to).map(|c| (screen, (c as char).to_string())));
                 }
