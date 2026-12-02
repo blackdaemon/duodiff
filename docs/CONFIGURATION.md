@@ -21,6 +21,7 @@ fix it. `duodiff --check` reports the same problem and exits non-zero.
 | `diff_context` | integer | `3` | Unchanged context lines shown around each hunk in the collapsed File Diff view (`f` toggles full vs. collapsed). |
 | `inline_diff_height_percent` | integer | `50` | The inline File Diff panel's share of the Directory Tree's screen height, 20–80 in steps of 5. `}` and `{` grow and shrink it, and the new size persists. |
 | `scan_mode` | string | `"fast"` | Scan mode: `"fast"` (size + mtime) or `"precise"` (streaming SHA-256). Change it with `c`, the Config screen, or the palette — all persist. `--scan-mode <fast\|precise>` overrides it for one session without writing the file. |
+| `watch` | bool | `true` | Follow changes made on disk outside duodiff: the Directory Tree rescans the directory that changed, keeping the cursor on its row, and File Diff reloads a changed file unless it has staged changes. Turn it off for a tree too large for the system's file watch limit. |
 | `respect_gitignore` | bool | `true` | Read each root's nested `.gitignore` rules. `--gitignore` / `--no-gitignore` override it for one session without writing the file, until you change it in the Config screen. |
 | `global_exclusions` | string list | built-in VCS/junk list | Rules for both roots, applied before their `.gitignore` and `.duodiffignore` rules. Set `[]` to disable the defaults; repeated `--exclude` patterns are session-only and take precedence. |
 

@@ -939,6 +939,22 @@ pub fn recompute_folder_state_from_children(node: &mut AlignedNode) {
 
 /// Replace the subtree at `path` (relative) with `new_node`, then refresh
 /// ancestor folder states. Returns `false` if `path` is not in the tree.
+/// The node at `path` in the tree under `root`, matched as
+/// [`replace_subtree`] matches it.
+pub fn subtree<'a>(root: &'a AlignedNode, path: &Path) -> Option<&'a AlignedNode> {
+    let matches = |node: &AlignedNode, exact: bool| {
+        let hit = |p: &Path| path == p || (!exact && path.starts_with(p));
+        hit(&node.relative_path)
+            || node.left_relative_path.as_deref().is_some_and(hit)
+            || node.right_relative_path.as_deref().is_some_and(hit)
+    };
+    if matches(root, true) {
+        return Some(root);
+    }
+    let child = root.children.iter().find(|child| matches(child, false))?;
+    subtree(child, path)
+}
+
 pub fn replace_subtree(root: &mut AlignedNode, path: &Path, new_node: AlignedNode) -> bool {
     let matches_root = root.relative_path == path
         || root.left_relative_path.as_deref() == Some(path)

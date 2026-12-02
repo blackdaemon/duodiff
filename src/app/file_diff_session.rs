@@ -25,6 +25,9 @@ pub(crate) struct FileDiffSession {
     loading: LoadState,
     /// The row opened in File Diff; a background scan may move the tree cursor.
     opened_row: Option<FlatRow>,
+    /// The pair changed on disk while an open or reload was reading it, which
+    /// may have read it before the change: refresh once that load finishes.
+    refresh_after_load: Option<(Pair<SideSource>, String)>,
 }
 
 /// Read both sides, naming the side that failed and, through `hint`, the way
@@ -69,6 +72,15 @@ pub(crate) enum LoadOutcome {
         message: Option<String>,
         info: Pair<Option<crate::diff::FileInfo>>,
     },
+    /// The pair as read again after it changed on disk replaced what File
+    /// Diff showed, keeping the scroll; `changed` is a side that differs.
+    Refreshed {
+        info: Pair<Option<crate::diff::FileInfo>>,
+        changed: PathBuf,
+    },
+    /// The pair changed on disk but File Diff has staged changes since, so
+    /// it kept them; `changed` is a side that differs.
+    RefreshKept(PathBuf),
     /// The pair could not be read again; File Diff and its staged edits are
     /// as they were.
     ReloadFailed(String),
@@ -79,7 +91,14 @@ pub(crate) enum LoadOutcome {
 /// Why a load runs, which decides what its result does.
 enum LoadKind {
     Open,
-    Reload { message: Option<String> },
+    Reload {
+        message: Option<String>,
+    },
+    /// The pair changed on disk. It reads unseen: no loading screen, and File
+    /// Diff stays usable while it reads.
+    Refresh {
+        paths: Pair<PathBuf>,
+    },
 }
 
 impl FileDiffSession {
@@ -109,6 +128,19 @@ impl FileDiffSession {
     /// The Directory Tree row File Diff was opened on.
     pub(crate) fn opened_row(&self) -> Option<&FlatRow> {
         self.opened_row.as_ref()
+    }
+
+    /// Take the opened row as a scan listed it again, so File Diff's sizes
+    /// and times follow the disk. A row the tree no longer lists is kept.
+    pub(crate) fn follow_rows(&mut self, rows: &[FlatRow]) {
+        if let Some(opened) = self.opened_row.as_mut() {
+            if let Some(row) = rows
+                .iter()
+                .find(|row| row.relative_path == opened.relative_path)
+            {
+                *opened = row.clone();
+            }
+        }
     }
 
     /// Open `sources` — `row` under each root — in the background, keeping
@@ -156,6 +188,30 @@ impl FileDiffSession {
         );
     }
 
+    /// Read `sources` again after they changed on disk, unseen, to replace
+    /// what File Diff shows once read, keeping the scroll. Returns `false`,
+    /// reading nothing, when there are staged changes a reload would throw
+    /// away. A load already reading the pair is followed by this one.
+    pub(crate) fn refresh(&mut self, sources: Pair<SideSource>, hint: String) -> bool {
+        if self.content.is_dirty() {
+            return false;
+        }
+        if self.loading.started.is_some()
+            && !matches!(self.loading.kind, Some(LoadKind::Refresh { .. }))
+        {
+            self.refresh_after_load = Some((sources, hint));
+            return true;
+        }
+        let paths = sources.as_ref().map(|source| source.path().to_path_buf());
+        self.loading.request(
+            LoadKind::Refresh { paths },
+            sources,
+            hint,
+            self.content.clone(),
+        );
+        true
+    }
+
     /// Whether the load in flight is a reload, which Back cancels without
     /// leaving File Diff.
     pub(crate) fn is_reloading(&self) -> bool {
@@ -187,6 +243,16 @@ impl FileDiffSession {
         let Some(kind) = self.loading.finish(generation) else {
             return LoadOutcome::Stale;
         };
+        let outcome = self.finish_kind(kind, result);
+        if !matches!(outcome, LoadOutcome::OpenFailed(_)) {
+            if let Some((sources, hint)) = self.refresh_after_load.take() {
+                self.refresh(sources, hint);
+            }
+        }
+        outcome
+    }
+
+    fn finish_kind(&mut self, kind: LoadKind, result: Result<Box<Loaded>, String>) -> LoadOutcome {
         match (kind, result) {
             (LoadKind::Open, Ok(loaded)) => {
                 self.content = loaded.content;
@@ -207,6 +273,26 @@ impl FileDiffSession {
                 }
             }
             (LoadKind::Reload { .. }, Err(error)) => LoadOutcome::ReloadFailed(error),
+            (LoadKind::Refresh { paths }, Ok(mut loaded)) => {
+                let Some(side) = Side::BOTH
+                    .into_iter()
+                    .find(|&side| loaded.content.hash(side) != self.content.hash(side))
+                else {
+                    // Written by duodiff itself, or touched without a change.
+                    return LoadOutcome::Stale;
+                };
+                let changed = paths.side(side).clone();
+                if self.content.is_dirty() {
+                    return LoadOutcome::RefreshKept(changed);
+                }
+                loaded.content.scroll_like(&self.content);
+                self.content = loaded.content;
+                LoadOutcome::Refreshed {
+                    info: loaded.info,
+                    changed,
+                }
+            }
+            (LoadKind::Refresh { .. }, Err(error)) => LoadOutcome::ReloadFailed(error),
         }
     }
 
@@ -214,6 +300,7 @@ impl FileDiffSession {
     pub(crate) fn close(&mut self) {
         self.loading.cancel();
         self.opened_row = None;
+        self.refresh_after_load = None;
     }
 
     /// Forget the opened row and the hashes after the roots swapped sides.
@@ -315,12 +402,16 @@ pub(crate) struct LoadState {
 }
 
 impl LoadState {
+    /// Whether a load the user waits for is reading; a refresh after a
+    /// change on disk reads unseen.
     pub(crate) fn in_progress(&self) -> bool {
-        self.started.is_some()
+        self.started.is_some() && !matches!(self.kind, Some(LoadKind::Refresh { .. }))
     }
 
     pub(crate) fn elapsed_seconds(&self) -> Option<u64> {
-        self.started.map(|start| start.elapsed().as_secs())
+        self.started
+            .filter(|_| self.in_progress())
+            .map(|start| start.elapsed().as_secs())
     }
 
     fn request(
@@ -360,7 +451,7 @@ impl LoadState {
 
     /// The kind of the current load, when `generation` is it.
     fn finish(&mut self, generation: u64) -> Option<LoadKind> {
-        if generation != self.generation || !self.in_progress() {
+        if generation != self.generation || self.started.is_none() {
             return None;
         }
         self.started = None;
@@ -569,6 +660,136 @@ mod tests {
         assert!(!session.content().is_dirty());
         assert_eq!(session.content().buffer(Side::Right).lines[1], "newer");
         assert_eq!(session.content().scroll(), 5, "the user's scroll stays");
+    }
+
+    /// A rescan hands File Diff the row it was opened on as now listed,
+    /// with its new sizes; a row no longer listed stays as it was.
+    #[test]
+    fn the_opened_row_follows_a_rescan() {
+        use crate::test_support::{file_info, flat_row, flat_row_with_sides};
+        let mut session = FileDiffSession::with_context(3);
+        let sources = Pair::new(
+            SideSource::null_device(PathBuf::from("/dev/null")),
+            SideSource::null_device(PathBuf::from("/dev/null")),
+        );
+        session.open(
+            flat_row_with_sides(Some(file_info(false)), Some(file_info(false))),
+            sources,
+            String::new(),
+            3,
+        );
+        let mut grown = file_info(false);
+        grown.size = 42;
+        let rescanned = flat_row_with_sides(Some(file_info(false)), Some(grown));
+
+        session.follow_rows(&[flat_row("other"), rescanned.clone()]);
+        assert_eq!(session.opened_row(), Some(&rescanned));
+
+        session.follow_rows(&[flat_row("other")]);
+        assert_eq!(session.opened_row(), Some(&rescanned));
+    }
+
+    /// File Diff open on two files with nothing staged, scrolled down.
+    fn opened(left: &str, right: &str) -> (tempfile::TempDir, Pair<SideSource>, FileDiffSession) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Pair::new(dir.path().join("a.txt"), dir.path().join("b.txt"));
+        fs::write(&paths.left, left).unwrap();
+        fs::write(&paths.right, right).unwrap();
+        let mut session = FileDiffSession::with_context(3);
+        session.open_loaded(
+            paths
+                .as_ref()
+                .map(|path| LoadedText::from_bytes(fs::read(path).unwrap()).unwrap()),
+        );
+        session.content_mut().set_show_full(true);
+        session.content_mut().recompute_rows();
+        session.content_mut().set_frame(10, 40);
+        (dir, paths.map(SideSource::entry), session)
+    }
+
+    /// A side changed on disk replaces what File Diff shows, keeping the
+    /// scroll, and reads without a loading screen.
+    #[test]
+    fn a_change_on_disk_refreshes_unseen_and_keeps_the_scroll() {
+        let tail: String = (0..30).map(|i| format!("tail {i}\n")).collect();
+        let (_dir, sources, mut session) = opened(
+            &format!("keep\nleft\n{tail}"),
+            &format!("keep\nright\n{tail}"),
+        );
+        session.content_mut().set_scroll(5);
+        fs::write(sources.right.path(), format!("keep\nnewer\n{tail}")).unwrap();
+        let right = sources.right.path().to_path_buf();
+
+        assert!(session.refresh(sources, String::new()));
+        assert!(!session.loading().in_progress(), "no loading screen");
+        assert_eq!(session.loading().elapsed_seconds(), None);
+
+        assert_eq!(
+            finish_now(&mut session),
+            LoadOutcome::Refreshed {
+                info: Pair::new(None, None),
+                changed: right,
+            }
+        );
+        assert_eq!(session.content().buffer(Side::Right).lines[1], "newer");
+        assert_eq!(session.content().scroll(), 5);
+    }
+
+    /// A save duodiff made itself, or a touch that left the bytes alone,
+    /// reads back what File Diff shows and changes nothing.
+    #[test]
+    fn a_refresh_that_reads_the_same_bytes_changes_nothing() {
+        let (_dir, sources, mut session) = opened("same\n", "other\n");
+        session.content_mut().set_scroll(1);
+
+        assert!(session.refresh(sources, String::new()));
+        assert_eq!(finish_now(&mut session), LoadOutcome::Stale);
+        assert_eq!(session.content().scroll(), 1);
+    }
+
+    /// Staged changes are never thrown away by a change on disk: none is
+    /// read while they exist, and one staged while it read keeps them.
+    #[test]
+    fn a_change_on_disk_keeps_staged_changes() {
+        let (_dir, sources, mut session) = staged("keep\nleft\n", "keep\nright\n");
+        fs::write(sources.right.path(), "keep\nnewer\n").unwrap();
+        assert!(!session.refresh(sources.clone(), String::new()));
+        assert!(session.take_job().is_none(), "nothing is read");
+
+        let (_dir, sources, mut session) = opened("keep\nleft\n", "keep\nright\n");
+        fs::write(sources.right.path(), "keep\nnewer\n").unwrap();
+        let right = sources.right.path().to_path_buf();
+        assert!(session.refresh(sources, String::new()));
+        let job = session.take_job().unwrap();
+        session.content_mut().set_scroll(1);
+        assert!(session
+            .content_mut()
+            .stage_active_hunk(HunkCopyDirection::LeftToRight)
+            .unwrap());
+
+        let generation = job.generation;
+        assert_eq!(
+            session.finish(generation, job.load()),
+            LoadOutcome::RefreshKept(right)
+        );
+        assert!(session.content().is_dirty());
+        assert_eq!(session.content().buffer(Side::Right).lines[1], "left");
+    }
+
+    /// A change seen while the pair is being opened may predate what the
+    /// open read, so the pair is read again once the open finishes.
+    #[test]
+    fn a_change_during_a_load_refreshes_after_it() {
+        let (_dir, sources, mut session) = opened("a\n", "b\n");
+        session.reload(sources.clone(), String::new(), None);
+        assert!(session.refresh(sources, String::new()));
+        assert!(session.is_reloading(), "the reload is not replaced");
+
+        assert!(matches!(
+            finish_now(&mut session),
+            LoadOutcome::Reloaded { .. }
+        ));
+        assert!(session.take_job().is_some(), "a refresh follows");
     }
 
     #[test]

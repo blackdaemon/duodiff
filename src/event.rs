@@ -42,6 +42,13 @@ pub enum AppEvent {
         generation: u64,
         result: Result<Box<crate::app::file_diff_session::Loaded>, String>,
     },
+    /// These paths changed on disk outside duodiff, gathered over a burst
+    /// of changes (`crate::watch`). Each is named under the root or folder
+    /// the session watches it by.
+    DiskChanged(Vec<std::path::PathBuf>),
+    /// The watcher stopped reporting some changes, such as a new directory
+    /// past the system's watch limit. Sent once per watcher.
+    WatchFailed(String),
     Tick,
     UpdateCheckOutcome(crate::upgrade::UpdateCheckOutcome),
 }
