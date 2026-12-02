@@ -501,6 +501,38 @@ impl FileDiffState {
         self.scroll = self.scroll.saturating_sub(self.page_step());
     }
 
+    /// Half a page down (`Ctrl+d`), stopping at [`FileDiffState::max_scroll`].
+    /// See [`FileDiffState::scroll_down`] on `nav_row`.
+    pub(crate) fn half_page_down(&mut self) {
+        self.nav_row = None;
+        self.scroll = (self.scroll + self.half_page_step()).min(self.max_scroll());
+    }
+
+    /// Half a page up (`Ctrl+u`), no-op past the top. See
+    /// [`FileDiffState::scroll_down`] on `nav_row`.
+    pub(crate) fn half_page_up(&mut self) {
+        self.nav_row = None;
+        self.scroll = self.scroll.saturating_sub(self.half_page_step());
+    }
+
+    fn half_page_step(&self) -> usize {
+        (self.visible_height / 2).max(1)
+    }
+
+    /// Scroll to the first row (`Home` / `gg`). See
+    /// [`FileDiffState::scroll_down`] on `nav_row`.
+    pub(crate) fn scroll_to_top(&mut self) {
+        self.nav_row = None;
+        self.scroll = 0;
+    }
+
+    /// Scroll to the last page (`End` / `G`). See
+    /// [`FileDiffState::scroll_down`] on `nav_row`.
+    pub(crate) fn scroll_to_bottom(&mut self) {
+        self.nav_row = None;
+        self.scroll = self.max_scroll();
+    }
+
     /// Horizontal step left, when wrap is off (no-op while wrapping or at the
     /// left edge).
     pub(crate) fn h_scroll_left(&mut self) {
@@ -653,6 +685,27 @@ mod tests {
 
         diff.set_scroll(3);
         diff.page_up();
+        assert_eq!(diff.scroll(), 0);
+    }
+
+    #[test]
+    fn half_page_top_and_bottom_scroll_the_diff() {
+        let mut diff = FileDiffState::default();
+        diff.set_rows((0..30).map(|_| equal_row("x")).collect());
+        diff.set_text_frame(10, 0); // half page = 5, max scroll = 20
+
+        diff.half_page_down();
+        assert_eq!(diff.scroll(), 5);
+        diff.half_page_up();
+        assert_eq!(diff.scroll(), 0);
+        diff.half_page_up();
+        assert_eq!(diff.scroll(), 0);
+
+        diff.scroll_to_bottom();
+        assert_eq!(diff.scroll(), 20);
+        diff.half_page_down();
+        assert_eq!(diff.scroll(), 20);
+        diff.scroll_to_top();
         assert_eq!(diff.scroll(), 0);
     }
 

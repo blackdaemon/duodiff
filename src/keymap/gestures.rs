@@ -18,6 +18,14 @@ pub enum Gesture {
     MoveUp,
     PageDown,
     PageUp,
+    HalfPageDown,
+    HalfPageUp,
+    /// The first row (`Home`, or `g` pressed twice).
+    Top,
+    /// The last row (`End` / `G`).
+    Bottom,
+    /// The first `g` of `gg`: the next key decides whether it goes to the top.
+    PendingTop,
     ScrollLeft,
     ScrollRight,
     /// Expand or collapse the selected directory.
@@ -40,6 +48,8 @@ enum Modifiers {
     NoAlt,
     /// Any with Ctrl.
     Ctrl,
+    /// Any without Ctrl, so a letter's Ctrl chord stays free.
+    NoCtrl,
 }
 
 impl Modifiers {
@@ -48,6 +58,7 @@ impl Modifiers {
             Self::Any => true,
             Self::NoAlt => !modifiers.contains(KeyModifiers::ALT),
             Self::Ctrl => modifiers.contains(KeyModifiers::CONTROL),
+            Self::NoCtrl => !modifiers.contains(KeyModifiers::CONTROL),
         }
     }
 
@@ -55,7 +66,7 @@ impl Modifiers {
     #[cfg(test)]
     fn shown(self) -> KeyModifiers {
         match self {
-            Self::Any | Self::NoAlt => KeyModifiers::NONE,
+            Self::Any | Self::NoAlt | Self::NoCtrl => KeyModifiers::NONE,
             Self::Ctrl => KeyModifiers::CONTROL,
         }
     }
@@ -89,8 +100,8 @@ const CONFIG: Option<ViewMode> = Some(ViewMode::ConfigMenu);
 const HELP: Option<ViewMode> = Some(ViewMode::Help);
 
 use Gesture as G;
-use KeyCode::{Char, Down, Enter, Left, Right, Up};
-use Modifiers::{Any, Ctrl, NoAlt};
+use KeyCode::{Char, Down, End, Enter, Home, Left, PageDown, PageUp, Right, Up};
+use Modifiers::{Any, Ctrl, NoAlt, NoCtrl};
 
 const TABLE: &[Entry] = &[
     entry(None, Char(';'), Any, G::OpenPalette),
@@ -101,6 +112,14 @@ const TABLE: &[Entry] = &[
     entry(TREE, Up, NoAlt, G::MoveUp),
     entry(TREE, Char('f'), Ctrl, G::PageDown),
     entry(TREE, Char('b'), Ctrl, G::PageUp),
+    entry(TREE, PageDown, Any, G::PageDown),
+    entry(TREE, PageUp, Any, G::PageUp),
+    entry(TREE, Char('d'), Ctrl, G::HalfPageDown),
+    entry(TREE, Char('u'), Ctrl, G::HalfPageUp),
+    entry(TREE, Home, Any, G::Top),
+    entry(TREE, End, Any, G::Bottom),
+    entry(TREE, Char('g'), NoCtrl, G::PendingTop),
+    entry(TREE, Char('G'), NoCtrl, G::Bottom),
     entry(TREE, Char(' '), Any, G::Toggle),
     entry(DIFF, Char('j'), Any, G::MoveDown),
     entry(DIFF, Down, NoAlt, G::MoveDown),
@@ -108,6 +127,14 @@ const TABLE: &[Entry] = &[
     entry(DIFF, Up, NoAlt, G::MoveUp),
     entry(DIFF, Char('f'), Ctrl, G::PageDown),
     entry(DIFF, Char('b'), Ctrl, G::PageUp),
+    entry(DIFF, PageDown, Any, G::PageDown),
+    entry(DIFF, PageUp, Any, G::PageUp),
+    entry(DIFF, Char('d'), Ctrl, G::HalfPageDown),
+    entry(DIFF, Char('u'), Ctrl, G::HalfPageUp),
+    entry(DIFF, Home, Any, G::Top),
+    entry(DIFF, End, Any, G::Bottom),
+    entry(DIFF, Char('g'), NoCtrl, G::PendingTop),
+    entry(DIFF, Char('G'), NoCtrl, G::Bottom),
     entry(DIFF, Left, Any, G::ScrollLeft),
     entry(DIFF, Right, Any, G::ScrollRight),
     entry(CONFIG, Char('j'), Any, G::MoveDown),
@@ -237,8 +264,17 @@ mod tests {
                 }
             }
         }
+        // Named keys are spelled in lowercase in the config file; a single
+        // character is taken literally (`G` is not `g`).
         let mut expected: Vec<(Option<ViewMode>, String)> = shown_keys()
-            .map(|(screen, key)| (screen, key.to_lowercase()))
+            .map(|(screen, key)| {
+                let spelled = if key.chars().count() > 1 {
+                    key.to_lowercase()
+                } else {
+                    key
+                };
+                (screen, spelled)
+            })
             .collect();
         let order =
             |(screen, key): &(Option<ViewMode>, String)| (format!("{screen:?}"), key.clone());
