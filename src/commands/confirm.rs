@@ -122,7 +122,8 @@ impl Commands {
         }
     }
 
-    /// Write the staged buffers, then rescan the tree so the row states follow.
+    /// Write the staged buffers; the saved entry's row follows on its own
+    /// ([`App::save_staged`]).
     ///
     /// A conflict writes nothing and asks again, naming the paths that moved:
     /// it is the one effect that answers with another question. `then_leave`
@@ -133,7 +134,6 @@ impl Commands {
                 if then_leave {
                     app.leave_file_diff();
                 }
-                app.request_rescan();
                 Outcome::Message {
                     text: "Saved staged changes".to_string(),
                 }
