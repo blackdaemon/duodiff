@@ -1,11 +1,10 @@
-//! The inline File Diff panel's own state: its enabled toggle and the
-//! background-open error it tracks against the selected row.
+//! The inline File Diff panel's own state: its enabled toggle, the row it
+//! shows, and the background-open error it tracks against a row.
 //!
-//! Owned by [`App::inline_panel`](super::App::inline_panel)/
-//! [`App::inline_panel_mut`](super::App::inline_panel_mut); production code
-//! reaches it only through the `App` methods that wrap these.
+//! Owned by `App`; production code reaches it only through the `App` methods
+//! that wrap these (`App::sync_inline_file_diff` and friends).
 
-use std::path::{Path, PathBuf};
+use super::FlatRow;
 
 /// What the inline File Diff panel shows for the selected Directory Tree row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,10 +26,17 @@ pub(crate) struct InlineFileDiffPanel {
     /// does not by itself paint the panel — that still follows the selected
     /// row and the terminal's size.
     enabled: bool,
-    /// A background open that failed, for the panel to report against its
-    /// row: `FileDiffSession` forgets the row once an open fails (ADR-0007),
-    /// so this is captured before that happens.
-    error: Option<(PathBuf, String)>,
+    /// The row as listed when the panel last asked the session to read it.
+    /// A scan that lists the same file with other sizes or times no longer
+    /// matches it, which is how the panel knows to read the file again. Kept
+    /// apart from the session's opened row, which may follow the tree on its
+    /// own.
+    shown: Option<FlatRow>,
+    /// A background read that failed, held against the row as it was listed
+    /// then: `FileDiffSession` forgets the row once an open fails (ADR-0007),
+    /// and the panel must not retry it every frame. A rescan that lists the
+    /// row differently lets it be tried again.
+    error: Option<(FlatRow, String)>,
 }
 
 impl InlineFileDiffPanel {
@@ -38,24 +44,35 @@ impl InlineFileDiffPanel {
         self.enabled
     }
 
-    /// Flip the panel on or off, and report the new state.
+    /// Flip the panel on or off, and report the new state. Hiding it forgets
+    /// what it showed.
     pub(crate) fn toggle_enabled(&mut self) -> bool {
         self.enabled = !self.enabled;
+        if !self.enabled {
+            self.shown = None;
+            self.error = None;
+        }
         self.enabled
     }
 
-    /// The background-open error held against `path`, if any.
-    pub(crate) fn error_for(&self, path: &Path) -> Option<&str> {
+    /// The row the panel last asked the session to read, as listed then.
+    pub(crate) fn shown(&self) -> Option<&FlatRow> {
+        self.shown.as_ref()
+    }
+
+    pub(crate) fn set_shown(&mut self, row: Option<FlatRow>) {
+        self.shown = row;
+    }
+
+    /// The error held against `row`, if it is listed as it was when the
+    /// read failed.
+    pub(crate) fn error_for(&self, row: &FlatRow) -> Option<&str> {
         self.error
             .as_ref()
-            .and_then(|(p, message)| (p == path).then_some(message.as_str()))
+            .and_then(|(failed, message)| (failed == row).then_some(message.as_str()))
     }
 
-    pub(crate) fn set_error(&mut self, path: PathBuf, message: String) {
-        self.error = Some((path, message));
-    }
-
-    pub(crate) fn clear_error(&mut self) {
-        self.error = None;
+    pub(crate) fn set_error(&mut self, row: FlatRow, message: String) {
+        self.error = Some((row, message));
     }
 }

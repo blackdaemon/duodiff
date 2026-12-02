@@ -18,7 +18,11 @@ presentation.
 ## Consequences
 
 - The Directory Tree remains the Screen while the panel is inline; opening
-  full-screen File Diff is a Screen transition, not a second session.
+  full-screen File Diff is a Screen transition, not a second session, and
+  reads nothing when the session is already open on the row as listed now.
+- The session can now outlive the File Diff Screen, so its opened row is the
+  Compared pair only while that Screen is open. On the Directory Tree,
+  Commands act on the selected row, whatever the session holds.
 - View assembly, shared layout and hit testing, and pure painting remain at
   their existing seams (ADR-0001 and ADR-0002). Frame preparation does not
   initiate loads.
