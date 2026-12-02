@@ -31,8 +31,8 @@ The narrow column between the two panes marks each aligned pair:
 | Symbol | Meaning |
 | --- | --- |
 | `=` | No difference found by the active scan mode. |
-| `≈` | **Content unverified** — the bytes were not compared. In Fast mode the sizes match but the timestamps differ; in Precise mode a side could not be read or hashed. Switch to Precise mode (`c`) to resolve it. |
-| `≠` | A difference the scan established (a size mismatch, or content that hashed differently). |
+| `≈` | **Content unverified** — the bytes were not compared. In Fast mode the sizes match but the timestamps differ; in Precise mode a side could not be read. Switch to Precise mode (`c`) to resolve it. |
+| `≠` | A difference the scan established (a size mismatch, or content that differs). |
 | `<` / `>` | Present on the left / right side only. |
 | `!` | One side is a file, the other a directory. |
 | `Aa` | Case-only path mismatch or collision. |
@@ -77,7 +77,7 @@ Each pane's bottom border shows the selected row as `n/N` among currently visibl
 Symlink policy: directory scans **do not follow** symlinks (they appear as leaf entries, which prevents cycles). Copy refuses destinations outside the target root and **recreates** symlinks instead of walking through them.
 | `;` / `Ctrl+p` | **Command Palette**: Open the searchable command surface for this screen. |
 | `C` | **Settings**: Open the configuration screen to select the active external diff tool. |
-| `c` | **Toggle Scan Mode**: Switch between **Fast mode** (size and modification time) and **Precise mode** (content SHA-256 streaming hash). The new mode is persisted to `config.toml` first, then adopted, then one background re-scan starts; if saving fails the previous mode is kept and no re-scan runs. |
+| `c` | **Toggle Scan Mode**: Switch between **Fast mode** (size and modification time) and **Precise mode** (byte-by-byte content comparison). The new mode is persisted to `config.toml` first, then adopted, then one background re-scan starts; if saving fails the previous mode is kept and no re-scan runs. |
 | `r` | **Manual Re-scan**: Force a manual re-scan of the comparison directories. |
 | `s` | **Swap Directories**: Swap the left and right comparison directories and trigger a re-scan; the selection stays on the same row through it. |
 | `q` | **Quit**: Exit the application. |

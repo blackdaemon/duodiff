@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -14,7 +14,7 @@ use crate::side::Side;
 pub enum UnverifiedReason {
     /// Fast mode: sizes match but timestamps differ, so no content was read.
     NotCompared,
-    /// Precise mode: a side could not be read or hashed, so content is unknown.
+    /// Precise mode: a side could not be read, so content is unknown.
     HashFailed,
 }
 
@@ -116,6 +116,11 @@ use unicode_normalization::UnicodeNormalization;
 
 /// Normalize a string for matching using Unicode default case folding (lowercase) plus NFC.
 pub fn normalize_for_matching(s: &str) -> String {
+    // ASCII folds to ASCII lowercase and is already NFC: skip both passes for
+    // the common case.
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
     s.chars().flat_map(|c| c.to_lowercase()).nfc().collect()
 }
 
@@ -279,7 +284,7 @@ impl AlignedNode {
     }
 }
 
-/// Streaming SHA-256 hex digest of a file (precise scan mode + file-diff info bar).
+/// Streaming SHA-256 hex digest of a file, for the file-diff info bar.
 /// Streams so large files are not held in RAM.
 pub fn compute_file_sha256(path: &Path) -> Result<String, std::io::Error> {
     use sha2::{Digest, Sha256};
@@ -355,34 +360,259 @@ pub(crate) struct ScannedEntry {
     pub(crate) is_valid_unicode: bool,
 }
 
-fn compute_file_state(
-    left_root: &Path,
-    right_root: &Path,
-    left_rel_path: &Path,
-    right_rel_path: &Path,
+/// What metadata alone says about a file present on both sides, or `None`
+/// when precise mode has to compare the bytes.
+fn file_state_from_metadata(
     left: &FileInfo,
     right: &FileInfo,
     precise_mode: bool,
-) -> DiffState {
+) -> Option<DiffState> {
     if left.size != right.size {
         // A size mismatch is a difference the scan established.
-        different_by_mtime(left.modified, right.modified)
+        Some(different_by_mtime(left.modified, right.modified))
     } else if precise_mode {
-        let left_full = left_root.join(left_rel_path);
-        let right_full = right_root.join(right_rel_path);
-        match (
-            compute_file_sha256(&left_full),
-            compute_file_sha256(&right_full),
-        ) {
-            (Ok(left_hash), Ok(right_hash)) if left_hash == right_hash => DiffState::Identical,
-            (Ok(_), Ok(_)) => different_by_mtime(left.modified, right.modified),
-            _ => DiffState::Unverified(UnverifiedReason::HashFailed),
-        }
+        None
     } else if left.modified == right.modified {
-        DiffState::Identical
+        Some(DiffState::Identical)
     } else {
-        DiffState::Unverified(UnverifiedReason::NotCompared)
+        Some(DiffState::Unverified(UnverifiedReason::NotCompared))
     }
+}
+
+/// Precise mode: classify a same-size file pair by its bytes.
+fn file_state_from_content(job: &CompareJob, buffers: &mut CompareBuffers) -> DiffState {
+    match same_content(&job.left_path, &job.right_path, buffers) {
+        Ok(true) => DiffState::Identical,
+        Ok(false) => different_by_mtime(job.left.modified, job.right.modified),
+        Err(_) => DiffState::Unverified(UnverifiedReason::HashFailed),
+    }
+}
+
+/// How much of each file a content comparison reads at a time.
+const COMPARE_CHUNK: usize = 256 * 1024;
+
+/// One read buffer per side, reused across the comparisons a worker runs.
+struct CompareBuffers {
+    left: Vec<u8>,
+    right: Vec<u8>,
+}
+
+impl CompareBuffers {
+    fn new() -> Self {
+        Self {
+            left: vec![0; COMPARE_CHUNK],
+            right: vec![0; COMPARE_CHUNK],
+        }
+    }
+}
+
+/// Whether two files hold the same bytes. Both are read in step and the
+/// comparison stops at the first chunk that differs, so a change near the
+/// start costs one chunk rather than reading and hashing two whole files.
+fn same_content(left: &Path, right: &Path, buffers: &mut CompareBuffers) -> std::io::Result<bool> {
+    let mut left_file = fs::File::open(left)?;
+    let mut right_file = fs::File::open(right)?;
+    loop {
+        let left_len = read_full(&mut left_file, &mut buffers.left)?;
+        let right_len = read_full(&mut right_file, &mut buffers.right)?;
+        if left_len != right_len || buffers.left[..left_len] != buffers.right[..right_len] {
+            return Ok(false);
+        }
+        if left_len < COMPARE_CHUNK {
+            return Ok(true);
+        }
+    }
+}
+
+/// Fill `buf` from `file`; it comes back short only at the end of the file.
+fn read_full(file: &mut fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+/// A same-size file pair whose bytes precise mode has to compare.
+struct CompareJob {
+    /// The pair's left relative path, which is unique in the tree: how the
+    /// finding finds its way back to the node.
+    key: PathBuf,
+    left_path: PathBuf,
+    right_path: PathBuf,
+    left: FileInfo,
+    right: FileInfo,
+}
+
+/// The state a file pair waiting for its comparison holds in the tree until
+/// [`apply_compared`] puts the finding in. The likeliest finding, so the
+/// fewest directory states need refreshing then.
+const PENDING_COMPARE: DiffState = DiffState::Identical;
+
+/// The most threads precise mode compares file contents on. A few keep a
+/// fast disk busy; many more would make a spinning one seek between files.
+const MAX_COMPARE_WORKERS: usize = 8;
+
+/// The channels to the threads comparing file contents for a precise scan.
+struct ComparePool {
+    jobs: std::sync::mpsc::SyncSender<CompareJob>,
+    results: std::sync::mpsc::Receiver<(PathBuf, DiffState)>,
+}
+
+/// One compare thread: take pairs until the walk closes the queue.
+fn compare_worker(
+    jobs: &std::sync::Mutex<std::sync::mpsc::Receiver<CompareJob>>,
+    results: std::sync::mpsc::Sender<(PathBuf, DiffState)>,
+) {
+    let mut buffers = CompareBuffers::new();
+    loop {
+        let job = match jobs.lock() {
+            Ok(queue) => queue.recv(),
+            Err(_) => return,
+        };
+        let Ok(job) = job else { return };
+        let state = file_state_from_content(&job, &mut buffers);
+        if results.send((job.key, state)).is_err() {
+            return;
+        }
+    }
+}
+
+/// One scan in progress: the item count it reports and, in precise mode,
+/// the file pairs it handed to the compare threads while it walks on.
+struct Walk<'a> {
+    precise_mode: bool,
+    /// Entries listed so far, on both sides.
+    count: usize,
+    /// The last count reported, which only ever grows.
+    reported: usize,
+    on_progress: &'a mut dyn FnMut(usize),
+    pool: Option<ComparePool>,
+    /// Pairs handed to the pool whose findings have not come back yet.
+    pending: usize,
+    /// Findings back from the pool, by [`CompareJob::key`].
+    found: HashMap<PathBuf, DiffState>,
+}
+
+impl<'a> Walk<'a> {
+    fn new(precise_mode: bool, on_progress: &'a mut dyn FnMut(usize)) -> Self {
+        Self {
+            precise_mode,
+            count: 0,
+            reported: 0,
+            on_progress,
+            pool: None,
+            pending: 0,
+            found: HashMap::new(),
+        }
+    }
+
+    /// Count one listed entry and report progress.
+    fn item(&mut self) {
+        self.count += 1;
+        if let Some(pool) = &self.pool {
+            while let Ok((key, state)) = pool.results.try_recv() {
+                self.pending -= 1;
+                self.found.insert(key, state);
+            }
+        }
+        self.report();
+    }
+
+    /// Report the entries listed, less both of each pair still waiting for
+    /// its comparison, so precise mode's count keeps moving until the last
+    /// pair is compared and ends where a fast scan's would.
+    fn report(&mut self) {
+        let shown = self.count.saturating_sub(2 * self.pending);
+        if shown > self.reported {
+            self.reported = shown;
+            (self.on_progress)(shown);
+        }
+    }
+
+    /// The state of a file present on both sides. A pair precise mode has to
+    /// read goes to the compare threads and holds [`PENDING_COMPARE`] until
+    /// [`Walk::finish_compares`].
+    fn file_state(
+        &mut self,
+        left_root: &Path,
+        right_root: &Path,
+        left: &ScannedEntry,
+        right: &ScannedEntry,
+    ) -> DiffState {
+        if let Some(state) = file_state_from_metadata(&left.info, &right.info, self.precise_mode) {
+            return state;
+        }
+        let job = CompareJob {
+            key: left.rel_path.clone(),
+            left_path: left_root.join(&left.rel_path),
+            right_path: right_root.join(&right.rel_path),
+            left: left.info.clone(),
+            right: right.info.clone(),
+        };
+        let job = match &self.pool {
+            Some(pool) => match pool.jobs.send(job) {
+                Ok(()) => {
+                    self.pending += 1;
+                    return PENDING_COMPARE;
+                }
+                Err(std::sync::mpsc::SendError(job)) => job,
+            },
+            None => job,
+        };
+        file_state_from_content(&job, &mut CompareBuffers::new())
+    }
+
+    /// Close the compare queue and wait for every finding, still reporting
+    /// progress as they come in.
+    fn finish_compares(&mut self) -> HashMap<PathBuf, DiffState> {
+        if let Some(ComparePool { jobs, results }) = self.pool.take() {
+            drop(jobs);
+            for (key, state) in results {
+                self.pending -= 1;
+                self.found.insert(key, state);
+                self.report();
+            }
+        }
+        std::mem::take(&mut self.found)
+    }
+}
+
+/// Put the compare threads' findings into the tree, and refresh the state of
+/// each directory above a file whose finding differs from
+/// [`PENDING_COMPARE`]. Returns whether `node`'s state changed.
+fn apply_compared(node: &mut AlignedNode, found: &mut HashMap<PathBuf, DiffState>) -> bool {
+    if found.is_empty() {
+        return false;
+    }
+    if let Some(state) = node
+        .left_relative_path
+        .as_deref()
+        .and_then(|path| found.remove(path))
+    {
+        let changed = node.state != state;
+        node.state = state;
+        return changed;
+    }
+    let mut child_changed = false;
+    for child in &mut node.children {
+        child_changed |= apply_compared(child, found);
+    }
+    if !child_changed {
+        return false;
+    }
+    // Only directories present on both sides hold compared pairs, and their
+    // state is always the rollup of their children's.
+    let state = aggregate_child_states(node.children.iter().map(|c| &c.state));
+    let changed = node.state != state;
+    node.state = state;
+    changed
 }
 
 #[cfg(test)]
@@ -412,45 +642,55 @@ pub(crate) fn align_scanned_entries(
     left_ignore: &mut IgnoreMatcher,
     right_ignore: &mut IgnoreMatcher,
 ) -> Result<Vec<AlignedNode>, std::io::Error> {
-    let mut count = 0usize;
+    let mut on_progress = |_| {};
+    let mut walk = Walk::new(precise_mode, &mut on_progress);
     align_scanned_entries_internal(
         left_root,
         right_root,
         left_entries,
         right_entries,
-        precise_mode,
         left_ignore,
         right_ignore,
-        &mut count,
-        &mut |_| {},
+        &mut walk,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Order a directory's children: folded normalized name first, then the
+/// original name. Each name is normalized once, not at every comparison.
+fn sort_children(children: &mut [AlignedNode]) {
+    children.sort_by_cached_key(|node| (normalize_for_matching(&node.name), node.name.clone()));
+}
+
 fn align_scanned_entries_internal(
     left_root: &Path,
     right_root: &Path,
     left_entries: Vec<ScannedEntry>,
     right_entries: Vec<ScannedEntry>,
-    precise_mode: bool,
     left_ignore: &mut IgnoreMatcher,
     right_ignore: &mut IgnoreMatcher,
-    count: &mut usize,
-    on_progress: &mut dyn FnMut(usize),
+    walk: &mut Walk<'_>,
 ) -> Result<Vec<AlignedNode>, std::io::Error> {
     let mut children = Vec::new();
 
-    // 1. Exact match pass by raw_name
+    // 1. Exact match pass by raw_name. A directory holds each name once, so
+    // a lookup by name finds the only candidate.
     let mut unmatched_left = Vec::new();
-    let mut matched_right_indices = std::collections::HashSet::new();
+    let mut matched_right = vec![false; right_entries.len()];
+    let right_by_name: HashMap<&std::ffi::OsStr, usize> = right_entries
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, entry)| (entry.raw_name.as_os_str(), i))
+        .collect();
 
     for left_entry in left_entries {
-        if let Some((r_idx, right_entry)) = right_entries
-            .iter()
-            .enumerate()
-            .find(|(i, r)| !matched_right_indices.contains(i) && r.raw_name == left_entry.raw_name)
-        {
-            matched_right_indices.insert(r_idx);
+        let found = right_by_name
+            .get(left_entry.raw_name.as_os_str())
+            .copied()
+            .filter(|&i| !matched_right[i]);
+        if let Some(r_idx) = found {
+            matched_right[r_idx] = true;
+            let right_entry = &right_entries[r_idx];
             let node = if left_entry.info.is_dir != right_entry.info.is_dir {
                 AlignedNode::matched(left_entry, right_entry, DiffState::TypeConflict)
             } else if left_entry.info.is_dir {
@@ -459,22 +699,12 @@ fn align_scanned_entries_internal(
                     right_root,
                     &left_entry.rel_path,
                     &right_entry.rel_path,
-                    precise_mode,
                     left_ignore,
                     right_ignore,
-                    count,
-                    on_progress,
+                    walk,
                 )?
             } else {
-                let state = compute_file_state(
-                    left_root,
-                    right_root,
-                    &left_entry.rel_path,
-                    &right_entry.rel_path,
-                    &left_entry.info,
-                    &right_entry.info,
-                    precise_mode,
-                );
+                let state = walk.file_state(left_root, right_root, &left_entry, right_entry);
                 AlignedNode::matched(left_entry, right_entry, state)
             };
             children.push(node);
@@ -482,10 +712,11 @@ fn align_scanned_entries_internal(
             unmatched_left.push(left_entry);
         }
     }
+    drop(right_by_name);
 
     let mut unmatched_right = Vec::new();
     for (i, right_entry) in right_entries.into_iter().enumerate() {
-        if !matched_right_indices.contains(&i) {
+        if !matched_right[i] {
             unmatched_right.push(right_entry);
         }
     }
@@ -513,13 +744,11 @@ fn align_scanned_entries_internal(
         }
     }
 
-    let mut all_folded_keys: Vec<String> = left_folded.keys().cloned().collect();
-    for k in right_folded.keys() {
-        if !all_folded_keys.contains(k) {
-            all_folded_keys.push(k.clone());
-        }
-    }
-    all_folded_keys.sort();
+    let all_folded_keys: BTreeSet<String> = left_folded
+        .keys()
+        .chain(right_folded.keys())
+        .cloned()
+        .collect();
 
     for key in all_folded_keys {
         let left_c = left_folded.remove(&key).unwrap_or_default();
@@ -540,11 +769,9 @@ fn align_scanned_entries_internal(
                         right_root,
                         &left_entry.rel_path,
                         &right_entry.rel_path,
-                        precise_mode,
                         left_ignore,
                         right_ignore,
-                        count,
-                        on_progress,
+                        walk,
                     )?;
                     dir_node.has_case_conflict = true;
                     dir_node.contains_case_conflict = true;
@@ -554,15 +781,7 @@ fn align_scanned_entries_internal(
                     dir_node.right_relative_path = Some(right_entry.rel_path);
                     dir_node
                 } else {
-                    let state = compute_file_state(
-                        left_root,
-                        right_root,
-                        &left_entry.rel_path,
-                        &right_entry.rel_path,
-                        &left_entry.info,
-                        &right_entry.info,
-                        precise_mode,
-                    );
+                    let state = walk.file_state(left_root, right_root, &left_entry, &right_entry);
                     AlignedNode::matched(left_entry, &right_entry, state).with_case_conflict()
                 };
                 children.push(node);
@@ -576,8 +795,7 @@ fn align_scanned_entries_internal(
                             &l_entry.rel_path,
                             Side::Left,
                             left_ignore,
-                            count,
-                            on_progress,
+                            walk,
                         )?
                     } else {
                         Vec::new()
@@ -594,8 +812,7 @@ fn align_scanned_entries_internal(
                             &r_entry.rel_path,
                             Side::Right,
                             right_ignore,
-                            count,
-                            on_progress,
+                            walk,
                         )?
                     } else {
                         Vec::new()
@@ -614,8 +831,7 @@ fn align_scanned_entries_internal(
                             &l_entry.rel_path,
                             Side::Left,
                             left_ignore,
-                            count,
-                            on_progress,
+                            walk,
                         )?
                     } else {
                         Vec::new()
@@ -631,8 +847,7 @@ fn align_scanned_entries_internal(
                             &r_entry.rel_path,
                             Side::Right,
                             right_ignore,
-                            count,
-                            on_progress,
+                            walk,
                         )?
                     } else {
                         Vec::new()
@@ -652,8 +867,7 @@ fn align_scanned_entries_internal(
                 &l_entry.rel_path,
                 Side::Left,
                 left_ignore,
-                count,
-                on_progress,
+                walk,
             )?
         } else {
             Vec::new()
@@ -667,8 +881,7 @@ fn align_scanned_entries_internal(
                 &r_entry.rel_path,
                 Side::Right,
                 right_ignore,
-                count,
-                on_progress,
+                walk,
             )?
         } else {
             Vec::new()
@@ -676,13 +889,7 @@ fn align_scanned_entries_internal(
         children.push(AlignedNode::right_only(r_entry, sub_children));
     }
 
-    // Sort children: folded normalized name first, then original name
-    children.sort_by(|a, b| {
-        let a_key = normalize_for_matching(&a.name);
-        let b_key = normalize_for_matching(&b.name);
-        a_key.cmp(&b_key).then_with(|| a.name.cmp(&b.name))
-    });
-
+    sort_children(&mut children);
     Ok(children)
 }
 
@@ -691,8 +898,7 @@ fn make_single_sided_tree_internal(
     rel_path: &Path,
     side: Side,
     ignore: &mut IgnoreMatcher,
-    count: &mut usize,
-    on_progress: &mut dyn FnMut(usize),
+    walk: &mut Walk<'_>,
 ) -> Result<Vec<AlignedNode>, std::io::Error> {
     let dir = root.join(rel_path);
     let mut children = Vec::new();
@@ -713,18 +919,10 @@ fn make_single_sided_tree_internal(
                 if ignore.is_ignored(&node_rel_path, info.is_dir)? {
                     continue;
                 }
-                *count += 1;
-                on_progress(*count);
+                walk.item();
                 let is_dir = info.is_dir;
                 let sub_children = if is_dir {
-                    make_single_sided_tree_internal(
-                        root,
-                        &node_rel_path,
-                        side,
-                        ignore,
-                        count,
-                        on_progress,
-                    )?
+                    make_single_sided_tree_internal(root, &node_rel_path, side, ignore, walk)?
                 } else {
                     Vec::new()
                 };
@@ -765,11 +963,7 @@ fn make_single_sided_tree_internal(
             }
         }
     }
-    children.sort_by(|a, b| {
-        let a_key = normalize_for_matching(&a.name);
-        let b_key = normalize_for_matching(&b.name);
-        a_key.cmp(&b_key).then_with(|| a.name.cmp(&b.name))
-    });
+    sort_children(&mut children);
     Ok(children)
 }
 
@@ -777,6 +971,8 @@ fn make_single_sided_tree_internal(
 ///
 /// The one way to scan: `on_progress` receives a running item count, and a
 /// caller that does not want progress passes `&mut |_| {}` (Issue #306).
+/// Precise mode compares file contents on a few threads while the walk goes
+/// on, and puts their findings into the tree once the walk is done.
 #[allow(clippy::too_many_arguments)]
 pub fn align_directories(
     left_root: &Path,
@@ -787,97 +983,117 @@ pub fn align_directories(
     right_ignore: &mut IgnoreMatcher,
     on_progress: &mut dyn FnMut(usize),
 ) -> Result<AlignedNode, std::io::Error> {
-    let mut count = 0usize;
-    align_directories_with_paths_internal(
-        left_root,
-        right_root,
-        relative_path,
-        relative_path,
-        precise_mode,
-        left_ignore,
-        right_ignore,
-        &mut count,
-        on_progress,
-    )
+    let mut walk = Walk::new(precise_mode, on_progress);
+    if !precise_mode {
+        return align_directories_with_paths_internal(
+            left_root,
+            right_root,
+            relative_path,
+            relative_path,
+            left_ignore,
+            right_ignore,
+            &mut walk,
+        );
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_COMPARE_WORKERS);
+    // Bounded, so a walk far ahead of the comparisons waits instead of
+    // queueing every pair in the tree.
+    let (jobs, queue) = std::sync::mpsc::sync_channel(workers * 64);
+    let queue = std::sync::Mutex::new(queue);
+    let (results_tx, results) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let results_tx = results_tx.clone();
+            let queue = &queue;
+            scope.spawn(move || compare_worker(queue, results_tx));
+        }
+        drop(results_tx);
+        walk.pool = Some(ComparePool { jobs, results });
+        let root = align_directories_with_paths_internal(
+            left_root,
+            right_root,
+            relative_path,
+            relative_path,
+            left_ignore,
+            right_ignore,
+            &mut walk,
+        );
+        let mut found = walk.finish_compares();
+        let mut root = root?;
+        apply_compared(&mut root, &mut found);
+        Ok(root)
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// List one directory's entries on one side, counting each one the rules
+/// keep.
+fn list_directory(
+    dir: &Path,
+    rel_path: &Path,
+    ignore: &mut IgnoreMatcher,
+    walk: &mut Walk<'_>,
+) -> Result<Vec<ScannedEntry>, std::io::Error> {
+    let mut listed = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let raw_name = entry.file_name();
+            let is_valid_unicode = raw_name.to_str().is_some();
+            let name = raw_name.to_string_lossy().into_owned();
+            let node_rel_path = rel_path.join(&raw_name);
+            if let Some(info) = file_info_from_dir_entry(&entry) {
+                if ignore.is_ignored(&node_rel_path, info.is_dir)? {
+                    continue;
+                }
+                walk.item();
+                listed.push(ScannedEntry {
+                    name,
+                    raw_name,
+                    rel_path: node_rel_path,
+                    info,
+                    is_valid_unicode,
+                });
+            }
+        }
+    }
+    Ok(listed)
+}
+
 fn align_directories_with_paths_internal(
     left_root: &Path,
     right_root: &Path,
     left_rel_path: &Path,
     right_rel_path: &Path,
-    precise_mode: bool,
     left_ignore: &mut IgnoreMatcher,
     right_ignore: &mut IgnoreMatcher,
-    count: &mut usize,
-    on_progress: &mut dyn FnMut(usize),
+    walk: &mut Walk<'_>,
 ) -> Result<AlignedNode, std::io::Error> {
     let left_dir = left_root.join(left_rel_path);
     let right_dir = right_root.join(right_rel_path);
+    let left_meta = left_dir.metadata().ok();
+    let right_meta = right_dir.metadata().ok();
 
-    let mut left_entries: Vec<ScannedEntry> = Vec::new();
-    if left_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&left_dir) {
-            for entry in entries.flatten() {
-                let raw_name = entry.file_name();
-                let is_valid_unicode = raw_name.to_str().is_some();
-                let name = raw_name.to_string_lossy().into_owned();
-                let node_rel_path = left_rel_path.join(&raw_name);
-                if let Some(info) = file_info_from_dir_entry(&entry) {
-                    if left_ignore.is_ignored(&node_rel_path, info.is_dir)? {
-                        continue;
-                    }
-                    *count += 1;
-                    on_progress(*count);
-                    left_entries.push(ScannedEntry {
-                        name,
-                        raw_name,
-                        rel_path: node_rel_path,
-                        info,
-                        is_valid_unicode,
-                    });
-                }
-            }
-        }
-    }
-
-    let mut right_entries: Vec<ScannedEntry> = Vec::new();
-    if right_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&right_dir) {
-            for entry in entries.flatten() {
-                let raw_name = entry.file_name();
-                let is_valid_unicode = raw_name.to_str().is_some();
-                let name = raw_name.to_string_lossy().into_owned();
-                let node_rel_path = right_rel_path.join(&raw_name);
-                if let Some(info) = file_info_from_dir_entry(&entry) {
-                    if right_ignore.is_ignored(&node_rel_path, info.is_dir)? {
-                        continue;
-                    }
-                    *count += 1;
-                    on_progress(*count);
-                    right_entries.push(ScannedEntry {
-                        name,
-                        raw_name,
-                        rel_path: node_rel_path,
-                        info,
-                        is_valid_unicode,
-                    });
-                }
-            }
-        }
-    }
+    let left_entries = if left_meta.as_ref().is_some_and(|m| m.is_dir()) {
+        list_directory(&left_dir, left_rel_path, left_ignore, walk)?
+    } else {
+        Vec::new()
+    };
+    let right_entries = if right_meta.as_ref().is_some_and(|m| m.is_dir()) {
+        list_directory(&right_dir, right_rel_path, right_ignore, walk)?
+    } else {
+        Vec::new()
+    };
 
     let children = align_scanned_entries_internal(
         left_root,
         right_root,
         left_entries,
         right_entries,
-        precise_mode,
         left_ignore,
         right_ignore,
-        count,
-        on_progress,
+        walk,
     )?;
 
     let folder_state = aggregate_child_states(children.iter().map(|c| &c.state));
@@ -890,9 +1106,6 @@ fn align_directories_with_paths_internal(
         .or_else(|| right_rel_path.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-
-    let left_meta = left_dir.metadata().ok();
-    let right_meta = right_dir.metadata().ok();
 
     let left_info = left_meta.map(|m| FileInfo {
         size: m.len(),
@@ -1839,6 +2052,122 @@ mod tests {
             normalize_for_matching(upper_nfd),
             normalize_for_matching(nfc)
         );
+    }
+
+    /// Precise mode compares contents off the walking thread: a pair found
+    /// to differ deep in the tree still makes every directory above it `≠`,
+    /// and leaves a sibling directory with only equal pairs `=`.
+    #[test]
+    fn test_precise_mode_content_difference_rolls_up_the_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let (left, right) = (temp.path().join("left"), temp.path().join("right"));
+        for root in [&left, &right] {
+            fs::create_dir_all(root.join("a/b")).unwrap();
+            fs::create_dir_all(root.join("same")).unwrap();
+            fs::write(root.join("same/x.txt"), "same").unwrap();
+            fs::write(root.join("a/top.txt"), "top").unwrap();
+        }
+        fs::write(left.join("a/b/deep.txt"), "left!").unwrap();
+        fs::write(right.join("a/b/deep.txt"), "right").unwrap();
+
+        let root = align_directories_with_shared_matcher(
+            &left,
+            &right,
+            Path::new(""),
+            true,
+            &IgnoreMatcher::default(),
+        )
+        .unwrap();
+
+        let child = |node: &AlignedNode, name: &str| -> AlignedNode {
+            node.children
+                .iter()
+                .find(|n| n.name == name)
+                .unwrap()
+                .clone()
+        };
+        let a = child(&root, "a");
+        let b = child(&a, "b");
+        assert!(child(&b, "deep.txt").state.is_known_difference());
+        assert!(b.state.is_known_difference());
+        assert!(a.state.is_known_difference());
+        assert!(root.state.is_known_difference());
+        assert_eq!(child(&a, "top.txt").state, DiffState::Identical);
+        assert_eq!(child(&root, "same").state, DiffState::Identical);
+    }
+
+    /// Files longer than one compare chunk are compared to their last byte,
+    /// and equal ones ending exactly on a chunk boundary are equal.
+    #[test]
+    fn test_precise_mode_compares_past_the_first_chunk() {
+        let temp = tempfile::tempdir().unwrap();
+        let (left, right) = (temp.path().join("left"), temp.path().join("right"));
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        let mut bytes = vec![7u8; COMPARE_CHUNK * 2 + 10];
+        fs::write(left.join("tail.bin"), &bytes).unwrap();
+        *bytes.last_mut().unwrap() = 8;
+        fs::write(right.join("tail.bin"), &bytes).unwrap();
+        let boundary = vec![1u8; COMPARE_CHUNK * 2];
+        fs::write(left.join("boundary.bin"), &boundary).unwrap();
+        fs::write(right.join("boundary.bin"), &boundary).unwrap();
+
+        let root = align_directories_with_shared_matcher(
+            &left,
+            &right,
+            Path::new(""),
+            true,
+            &IgnoreMatcher::default(),
+        )
+        .unwrap();
+
+        let state = |name: &str| root.children.iter().find(|n| n.name == name).unwrap().state;
+        assert!(state("tail.bin").is_known_difference());
+        assert_eq!(state("boundary.bin"), DiffState::Identical);
+    }
+
+    /// A precise scan reports the same strictly rising count as a fast one,
+    /// ending at every entry listed, though its comparisons finish after the
+    /// walk.
+    #[test]
+    fn test_precise_mode_progress_rises_to_the_full_count() {
+        let temp = tempfile::tempdir().unwrap();
+        let (left, right) = (temp.path().join("left"), temp.path().join("right"));
+        for root in [&left, &right] {
+            fs::create_dir_all(root.join("sub")).unwrap();
+            for i in 0..20 {
+                fs::write(root.join(format!("sub/f{i}.txt")), "same").unwrap();
+            }
+        }
+
+        let mut counts = Vec::new();
+        let (mut left_ignore, mut right_ignore) =
+            (IgnoreMatcher::default(), IgnoreMatcher::default());
+        align_directories(
+            &left,
+            &right,
+            Path::new(""),
+            true,
+            &mut left_ignore,
+            &mut right_ignore,
+            &mut |count| counts.push(count),
+        )
+        .unwrap();
+
+        assert_eq!(counts.last().copied(), Some(42));
+        for window in counts.windows(2) {
+            assert!(window[0] < window[1], "counts must strictly increase");
+        }
+    }
+
+    /// The ASCII shortcut in `normalize_for_matching` folds exactly as the
+    /// full Unicode path does.
+    #[test]
+    fn test_normalize_for_matching_ascii_shortcut_matches_unicode_path() {
+        for name in ["README.md", "Cargo.TOML", "a-B_c.9", "", "MiXeD Case ~!"] {
+            let unicode: String = name.chars().flat_map(|c| c.to_lowercase()).nfc().collect();
+            assert_eq!(normalize_for_matching(name), unicode);
+        }
     }
 
     /// Issue #250: align_directories fires progress callback with increasing counts.
