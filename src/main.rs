@@ -36,6 +36,7 @@ pub mod theme;
 pub mod ui;
 pub mod upgrade;
 pub mod view;
+pub mod watch;
 pub mod wrap;
 pub mod write;
 
@@ -109,12 +110,15 @@ where
     B::Error: 'static,
 {
     let mut commands = crate::commands::Commands::new(tx.clone());
+    let mut watching = watch::Watching::default();
     loop {
         if app.should_quit() {
             break;
         }
         // Start what the last event asked for before drawing, so the frame
-        // already shows a requested scan in flight.
+        // already shows a requested scan in flight. Watch before scanning,
+        // so a change made while the scan reads is not missed.
+        watch::run_requests(app, &mut watching, &tx);
         scan::run_requests::<terminal::RealTerminalGuard>(app, &tx);
         app::file_diff_session::run_requests(app, &tx);
         // Refresh viewport geometry *before* drawing and before the key/mouse
@@ -161,6 +165,12 @@ where
                 }
                 AppEvent::CommandFailed { message } => {
                     app.set_status(message, true);
+                }
+                AppEvent::DiskChanged(paths) => {
+                    app.apply_disk_changes(&paths);
+                }
+                AppEvent::WatchFailed(message) => {
+                    app.set_status(format!("Cannot watch for changes: {message}"), true);
                 }
                 AppEvent::Tick => {
                     app.scan_mut().tick();

@@ -386,29 +386,48 @@ impl DirectoryTreeState {
     }
 
     /// Adopt a finished scan's tree, keeping the expand state the previous
-    /// tree carried.
-    pub(crate) fn adopt(&mut self, node: AlignedNode) {
+    /// tree carried and the selected row where it is on screen. Returns
+    /// whether the tree differs from the one it replaced.
+    pub(crate) fn adopt(&mut self, node: AlignedNode) -> bool {
+        let changed = self.root_node.as_ref() != Some(&node);
         self.root_node = Some(node);
         self.reconcile_expanded();
-        self.refresh();
+        self.refresh_after_scan();
+        changed
     }
 
     /// Graft a freshly rescanned subtree into the tree, or adopt it wholesale
-    /// when there is no tree yet, keeping every directory's expand state.
-    /// Returns false, changing nothing, when `path` is not in the tree.
-    pub(crate) fn graft_subtree(&mut self, path: &Path, node: AlignedNode) -> bool {
-        let grafted = match self.root_node.as_mut() {
-            Some(root) => crate::diff::replace_subtree(root, path, node),
+    /// when there is no tree yet, keeping every directory's expand state and
+    /// the selected row where it is on screen. Returns whether the subtree
+    /// differs from the one it replaced, or `None`, changing nothing, when
+    /// `path` is not in the tree.
+    pub(crate) fn graft_subtree(&mut self, path: &Path, node: AlignedNode) -> Option<bool> {
+        let changed = match self.root_node.as_mut() {
+            Some(root) => {
+                let changed = crate::diff::subtree(root, path)? != &node;
+                crate::diff::replace_subtree(root, path, node).then_some(changed)
+            }
             None => {
                 self.root_node = Some(node);
-                true
+                Some(true)
             }
         };
-        if grafted {
+        if changed.is_some() {
             self.reconcile_expanded();
-            self.refresh();
+            self.refresh_after_scan();
         }
-        grafted
+        changed
+    }
+
+    /// Relist the tree after a scan replaced some of it. The cursor stays on
+    /// its row, and the row stays on the screen line it was on, so entries
+    /// appearing or vanishing above it do not move what the user is looking
+    /// at.
+    fn refresh_after_scan(&mut self) {
+        let line = self.selected_idx.saturating_sub(self.scroll_offset);
+        self.refresh();
+        self.scroll_offset = self.selected_idx.saturating_sub(line);
+        self.adjust_scroll(self.visible_height);
     }
 
     /// Expand the selected directory.

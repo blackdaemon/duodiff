@@ -129,7 +129,7 @@ Flat settings screen opened with `C` from the Directory Tree, File Diff, or Help
 | --- | --- |
 | `j` / `Down` | Move selection down (skips unavailable external diff tools) |
 | `k` / `Up` | Move selection up (skips unavailable external diff tools) |
-| `Enter` / `Space` | Select **Auto**, **Disabled**, or an available external diff tool, toggle **Check for updates** / **Mouse support** / **Light theme** / **Scan mode** / **Respect .gitignore**, or open **Global exclusions**. |
+| `Enter` / `Space` | Select **Auto**, **Disabled**, or an available external diff tool, toggle **Check for updates** / **Mouse support** / **Light theme** / **Scan mode** / **Watch for changes on disk** / **Respect .gitignore**, or open **Global exclusions**. |
 | `h` / `Left`, `l` / `Right` *(on the Diff context row)* | Decrease / increase the collapsed-view context radius by 1 line (0–50). |
 | `q` / `Esc` | Close Config and return to the screen you opened it from |
 | `?` | **Help**: Open the Help screen (opens on the Config topic). |
@@ -139,6 +139,8 @@ Flat settings screen opened with `C` from the Directory Tree, File Diff, or Help
 Settings are saved to `~/.config/duodiff/config.toml` only when you change a value here.
 
 **Scan mode** stays editable when Config is opened from the File Diff view; changing it re-scans the tree in the background without closing the diff. When a command-line flag — `--scan-mode`, `--no-mouse`, `--gitignore`, or `--no-gitignore` — holds a value other than the saved one, its row shows the value in effect and is annotated `session override; saved default: …`. Changing the row replaces the flag for the rest of the session and saves the new value, which removes the annotation.
+
+**Watch for changes on disk** (on by default) follows changes other programs make to the compared directories. The Directory Tree rescans just the directory that changed, keeps the cursor on its row and the row on its screen line, and says `Updated '<dir>/' after changes on disk` when what it lists changed. File Diff reloads a changed file in the background, keeping the scroll, unless it has staged changes: then it keeps them and says the file changed, and saving asks before overwriting it. Changes inside excluded paths are ignored. Turning it back on rescans once to catch up.
 
 In **Global exclusions**, `a` adds, `Enter` edits, `d` deletes, `r` restores the built-in defaults into the draft (still requires `Ctrl+s`), `J`/`K` reorder, `Ctrl+s` validates, saves, and starts one re-scan, while `Esc` cancels the entire editing session without saving or scanning. The list grows with the terminal and scrolls so the highlighted rule stays visible. The Config screen shows the per-root `.gitignore`/`.duodiffignore` sources and CLI rule count as read-only provenance.
 

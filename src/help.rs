@@ -277,7 +277,8 @@ Actions
             "  j / k, Down / Up   move the selection (skips unavailable tools)
   Enter / Space      select Auto, Disabled, or an available tool,
                      or toggle Check for updates / Mouse support / Theme
-                     / Scan mode / Respect .gitignore; Global exclusions opens
+                     / Scan mode / Watch for changes on disk / Respect
+                     .gitignore; Global exclusions opens
                      a list editor (a add, Enter edit, d delete, r restore
                      defaults, J/K reorder, Ctrl+s apply + one rescan, Esc cancel;
                      the list grows with the terminal and scrolls with the selection)

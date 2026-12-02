@@ -673,6 +673,7 @@ pub(crate) fn config(app: &App) -> ConfigView {
                     control: ConfigControl::Toggle,
                 }
             }
+            ConfigRowKind::Watch => toggle_row("Watch for changes on disk", settings.watch),
             ConfigRowKind::RespectGitignore => override_row(
                 "Respect .gitignore",
                 respect_gitignore,
