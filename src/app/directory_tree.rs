@@ -385,38 +385,43 @@ impl DirectoryTreeState {
         }
     }
 
+    /// Whether `node`, a scan of the directory at `path` (the root for an
+    /// empty path), differs from what the tree holds there. True when the
+    /// tree has nothing there yet.
+    pub(crate) fn differs_at(&self, path: &Path, node: &AlignedNode) -> bool {
+        let held = match &self.root_node {
+            Some(root) if path.as_os_str().is_empty() => Some(root),
+            Some(root) => crate::diff::subtree(root, path),
+            None => None,
+        };
+        held != Some(node)
+    }
+
     /// Adopt a finished scan's tree, keeping the expand state the previous
-    /// tree carried and the selected row where it is on screen. Returns
-    /// whether the tree differs from the one it replaced.
-    pub(crate) fn adopt(&mut self, node: AlignedNode) -> bool {
-        let changed = self.root_node.as_ref() != Some(&node);
+    /// tree carried and the selected row where it is on screen.
+    pub(crate) fn adopt(&mut self, node: AlignedNode) {
         self.root_node = Some(node);
         self.reconcile_expanded();
         self.refresh_after_scan();
-        changed
     }
 
     /// Graft a freshly rescanned subtree into the tree, or adopt it wholesale
     /// when there is no tree yet, keeping every directory's expand state and
-    /// the selected row where it is on screen. Returns whether the subtree
-    /// differs from the one it replaced, or `None`, changing nothing, when
-    /// `path` is not in the tree.
-    pub(crate) fn graft_subtree(&mut self, path: &Path, node: AlignedNode) -> Option<bool> {
-        let changed = match self.root_node.as_mut() {
-            Some(root) => {
-                let changed = crate::diff::subtree(root, path)? != &node;
-                crate::diff::replace_subtree(root, path, node).then_some(changed)
-            }
+    /// the selected row where it is on screen.
+    /// Returns false, changing nothing, when `path` is not in the tree.
+    pub(crate) fn graft_subtree(&mut self, path: &Path, node: AlignedNode) -> bool {
+        let grafted = match self.root_node.as_mut() {
+            Some(root) => crate::diff::replace_subtree(root, path, node),
             None => {
                 self.root_node = Some(node);
-                Some(true)
+                true
             }
         };
-        if changed.is_some() {
+        if grafted {
             self.reconcile_expanded();
             self.refresh_after_scan();
         }
-        changed
+        grafted
     }
 
     /// Relist the tree after a scan replaced some of it. The cursor stays on

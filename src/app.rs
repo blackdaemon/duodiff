@@ -284,7 +284,9 @@ impl App {
         if !self.scan.finish(generation) {
             return false;
         }
-        if self.directory_tree.adopt(node) {
+        let changed = self.directory_tree.differs_at(Path::new(""), &node);
+        self.directory_tree.adopt(node);
+        if changed {
             self.report_change_on_disk(Path::new(""));
         }
         self.file_diff.follow_rows(self.directory_tree.rows());
@@ -609,10 +611,11 @@ impl App {
         if !self.scan.finish(generation) {
             return;
         }
-        match self.directory_tree.graft_subtree(path, node) {
-            None => self.request_rescan(),
-            Some(true) => self.report_change_on_disk(path),
-            Some(false) => {}
+        let changed = self.directory_tree.differs_at(path, &node);
+        if !self.directory_tree.graft_subtree(path, node) {
+            self.request_rescan();
+        } else if changed {
+            self.report_change_on_disk(path);
         }
         self.file_diff.follow_rows(self.directory_tree.rows());
     }
