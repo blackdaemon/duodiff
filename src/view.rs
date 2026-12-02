@@ -20,14 +20,11 @@ pub fn prepare_frame(app: &mut App, area: ratatui::layout::Rect) {
                     crate::app::InlineFileDiffState::Ready
                 ),
             ) {
-                let inputs = crate::layout::DiffLayoutInputs {
-                    has_changes: app.diff().has_changes(),
-                    has_pair: pair_info(app).is_some(),
-                    footer_rows: 0,
-                };
-                let (height, width) =
-                    crate::layout::diff_layout(&inputs, crate::layout::inner(rect))
-                        .pane_text_size();
+                let (height, width) = crate::layout::diff_layout(
+                    &inline_diff_layout_inputs(app),
+                    crate::layout::inner(rect),
+                )
+                .pane_text_size();
                 app.prepare_diff_viewport(height, width);
             }
         }
@@ -159,8 +156,12 @@ pub enum InlinePanelView<'a> {
     /// The selected file could not be opened in the built-in diff.
     Unsupported(&'a str),
     /// The same content full-screen File Diff paints, windowed to the
-    /// panel's own height (ADR-0008).
-    Ready(Box<DiffView<'a>>),
+    /// panel's own height (ADR-0008), with the layout inputs frame
+    /// preparation sized that window by.
+    Ready {
+        diff: Box<DiffView<'a>>,
+        layout_inputs: crate::layout::DiffLayoutInputs,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -832,7 +833,20 @@ fn inline_panel(app: &App) -> Option<InlinePanelView<'_>> {
         InlineFileDiffState::Hidden => None,
         InlineFileDiffState::Loading => Some(InlinePanelView::Loading),
         InlineFileDiffState::Unsupported(message) => Some(InlinePanelView::Unsupported(message)),
-        InlineFileDiffState::Ready => Some(InlinePanelView::Ready(Box::new(diff(app)))),
+        InlineFileDiffState::Ready => Some(InlinePanelView::Ready {
+            diff: Box::new(diff(app)),
+            layout_inputs: inline_diff_layout_inputs(app),
+        }),
+    }
+}
+
+/// The inline panel's File Diff layout: no footer of its own, which the
+/// Directory Tree's footer stands in for.
+fn inline_diff_layout_inputs(app: &App) -> crate::layout::DiffLayoutInputs {
+    crate::layout::DiffLayoutInputs {
+        has_changes: app.diff().has_changes(),
+        has_pair: pair_info(app).is_some(),
+        footer_rows: 0,
     }
 }
 
@@ -930,7 +944,8 @@ fn pair_info(app: &App) -> Option<FilePairInfoView> {
 pub(crate) fn tree_layout_inputs(app: &App) -> crate::layout::TreeLayoutInputs {
     crate::layout::TreeLayoutInputs {
         footer_rows: footer(app, tree_footer_rows(app)).height(),
-        inline_panel_requested: inline_panel(app).is_some(),
+        inline_panel_requested: app.inline_file_diff_state()
+            != crate::app::InlineFileDiffState::Hidden,
         inline_panel_percent: app.settings().saved().inline_diff_height_percent,
     }
 }

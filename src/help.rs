@@ -140,7 +140,7 @@ Actions
   {toggle_scan}switch Fast / Precise scan mode (persists, then re-scans)
   {refresh}force a manual re-scan
   {toggle_inline_panel}show or hide the inline File Diff panel below the panes
-  {resize_inline_panel}grow / shrink the inline panel by 5% (20-80%, persisted)
+  {resize_inline_panel}shrink / grow the inline panel by 5% (20-80%, persisted)
   {swap_paths}swap the left and right directories
   {filter}open the filter bar; every printable character is typed
                  into the query (Ctrl+f: toggle diffs-only,
@@ -322,7 +322,8 @@ Actions
   Double Click   open diff view for a file, or expand/collapse a directory
   Scroll         scroll the directory tree, diff lines, Config screen, Help
                  topic/index, or the menu/palette list; over the Config
-                 screen's Diff context row, scroll adjusts its value
+                 screen's Diff context row, scroll adjusts its value;
+                 over the inline File Diff panel, it scrolls that diff
 
   Mouse is on by default; disable it in Config, in config.toml
   (mouse = false), or for one session with --no-mouse.",

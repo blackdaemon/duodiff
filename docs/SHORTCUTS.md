@@ -79,7 +79,7 @@ Symlink policy: directory scans **do not follow** symlinks (they appear as leaf 
 | `C` | **Settings**: Open the configuration screen to select the active external diff tool. |
 | `c` | **Toggle Scan Mode**: Switch between **Fast mode** (size and modification time) and **Precise mode** (content SHA-256 streaming hash). The new mode is persisted to `config.toml` first, then adopted, then one background re-scan starts; if saving fails the previous mode is kept and no re-scan runs. |
 | `r` | **Manual Re-scan**: Force a manual re-scan of the comparison directories. |
-| `i` | **Toggle Inline File Diff**: Show or hide an inline File Diff panel below the two tree panes, for the selected row. Disabled by default. |
+| `i` | **Toggle Inline File Diff**: Show or hide an inline File Diff panel below the two tree panes, for the selected file row (none for a directory). It reads the file in the background, and again when a re-scan finds it changed; when the built-in diff cannot show the file, the panel says why. `Enter` on the same row opens full-screen File Diff without reading the file again. Disabled by default. |
 | `}` | **Grow Inline File Diff Panel**: Increase the panel's share of the screen height by 5 percentage points (20–80%, persisted). Refused while the panel is hidden. |
 | `{` | **Shrink Inline File Diff Panel**: The same, decreasing by 5 percentage points. |
 | `s` | **Swap Directories**: Swap the left and right comparison directories and trigger a re-scan; the selection stays on the same row through it. |
@@ -191,7 +191,7 @@ no `--mouse` flag; turn it on in the Config screen instead).
 | **Left Click** | Select the clicked row. |
 | **Right Click** | Select the pointed row (Directory Tree) and open the Command Palette. |
 | **Double Click** | Open diff view for files, or expand/collapse directory folders. |
-| **Mouse Scroll** | Synchronously scroll directory trees or diff lines. Also scrolls the Config screen, Help topic body/index, and the unified menu/palette list; scrolling over the Config screen's **Diff context** row adjusts its value instead of moving the selection. |
+| **Mouse Scroll** | Synchronously scroll directory trees or diff lines. Also scrolls the Config screen, Help topic body/index, and the unified menu/palette list; scrolling over the Config screen's **Diff context** row adjusts its value instead of moving the selection, and scrolling over the inline File Diff panel scrolls its diff instead of the tree; full-screen File Diff on that row then opens where the panel was scrolled to. |
 
 ---
 

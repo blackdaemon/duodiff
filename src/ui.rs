@@ -1106,9 +1106,6 @@ fn push_diff_display_cells(
 }
 
 /// Paint the inline File Diff panel below the Directory Tree panes: a
-/// bordered box with a placeholder, an unsupported-file message, or a
-/// one-line summary once the shared `FileDiffSession` is open on the row.
-/// Paint the inline File Diff panel below the Directory Tree panes: a
 /// bordered box with a placeholder, an unsupported-file message, or the same
 /// diff content full-screen File Diff paints, windowed to the panel's own
 /// height (ADR-0008).
@@ -1118,9 +1115,8 @@ fn draw_inline_panel(
     area: Rect,
     theme: Theme,
 ) {
-    let title = " File Diff ".to_string();
     let block = Block::bordered()
-        .title(title)
+        .title(" File Diff ")
         .style(theme.base_style())
         .border_style(Style::default().fg(theme.dim));
     let inner = block.inner(area);
@@ -1137,14 +1133,12 @@ fn draw_inline_panel(
             ));
             f.render_widget(Paragraph::new(line), inner);
         }
-        crate::view::InlinePanelView::Ready(diff_view) => {
-            let diff_inputs = crate::layout::DiffLayoutInputs {
-                has_changes: !diff_view.hunks.is_empty(),
-                has_pair: diff_view.info.is_some(),
-                footer_rows: 0,
-            };
-            let diff_layout = crate::layout::diff_layout(&diff_inputs, inner);
-            draw_diff_content(f, diff_view, &diff_layout);
+        crate::view::InlinePanelView::Ready {
+            diff,
+            layout_inputs,
+        } => {
+            let diff_layout = crate::layout::diff_layout(layout_inputs, inner);
+            draw_diff_content(f, diff, &diff_layout);
         }
     }
 }
