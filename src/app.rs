@@ -446,6 +446,36 @@ impl App {
         self.diff_mut().set_frame(visible_height, pane_inner_width);
     }
 
+    /// Tell the user these directories, on the network filesystems named,
+    /// are not watched, and how to see changes made there.
+    pub(crate) fn report_not_watched(&mut self, dirs: &[(PathBuf, String)]) {
+        let named: Vec<String> = dirs
+            .iter()
+            .map(|(dir, fs_type)| format!("{} ({fs_type})", dir.display()))
+            .collect();
+        let refresh = self.keymap().hint(crate::commands::Command::Refresh);
+        self.set_status(
+            format!(
+                "Not watching {}: a network filesystem does not report changes made elsewhere; press {refresh} to rescan",
+                named.join(" and ")
+            ),
+            false,
+        );
+    }
+
+    /// Tell the user `dir` is not watched because setting up its watches
+    /// took too long, and how to see changes made there.
+    pub(crate) fn report_watch_too_slow(&mut self, dir: &Path) {
+        let refresh = self.keymap().hint(crate::commands::Command::Refresh);
+        self.set_status(
+            format!(
+                "Not watching {}: setting up its watches took too long; press {refresh} to rescan",
+                dir.display()
+            ),
+            false,
+        );
+    }
+
     /// Set a transient status message displayed in the footer.
     /// `is_error` = true → red styling, false → green styling.
     pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
