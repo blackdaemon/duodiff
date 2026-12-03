@@ -7,7 +7,8 @@ use crossterm::{
 use event::{AppEvent, EventHandler};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use std::path::PathBuf;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub mod app;
@@ -22,6 +23,7 @@ pub mod ignore;
 pub mod input;
 pub mod keymap;
 pub mod layout;
+pub mod picker;
 pub mod scan;
 pub mod settings;
 pub mod side;
@@ -46,10 +48,10 @@ pub mod write;
     about = "A cross-platform TUI for comparing two directories or two files"
 )]
 struct Args {
-    /// Left directory or file to compare
+    /// Left directory or file to compare (omit to choose in the TUI)
     #[arg(value_name = "LEFT")]
     left: Option<PathBuf>,
-    /// Right directory or file to compare
+    /// Right directory or file to compare (omit to choose in the TUI)
     #[arg(value_name = "RIGHT")]
     right: Option<PathBuf>,
     /// Glob pattern to exclude from comparison. Can be specified multiple times.
@@ -176,6 +178,118 @@ where
     Ok(())
 }
 
+/// The Open screen's loop, on the terminal `run_app` takes over once both
+/// paths are chosen: draw, then apply each key press until `open` accepts a
+/// pair or the user quits, which is `None`.
+async fn run_picker<B: ratatui::backend::Backend, T>(
+    terminal: &mut ratatui::Terminal<B>,
+    events: &mut EventHandler,
+    mut state: picker::PickerState,
+    theme: theme::Theme,
+    mut open: impl FnMut(&Path, &Path) -> Result<T, String>,
+) -> Result<Option<T>, Box<dyn std::error::Error>>
+where
+    B::Error: 'static,
+{
+    loop {
+        terminal.draw(|f| ui::draw_picker(f, &view::picker(&state, theme)))?;
+        let Some(event) = events.next().await else {
+            return Ok(None);
+        };
+        if let AppEvent::Terminal(crossterm::event::Event::Key(key)) = event {
+            if key.kind == crossterm::event::KeyEventKind::Press {
+                match state.handle_key(key, &mut open) {
+                    picker::PickerOutcome::Continue => {}
+                    picker::PickerOutcome::Done(opened) => return Ok(Some(opened)),
+                    picker::PickerOutcome::Quit => return Ok(None),
+                }
+            }
+        }
+    }
+}
+
+/// How a session starts, from the paths the command line named.
+#[derive(Debug, PartialEq, Eq)]
+enum StartupMode {
+    /// Both paths were named.
+    Args(PathBuf, PathBuf),
+    /// Fewer were named, on a terminal: choose on the Open screen, starting
+    /// from the left path when there is one.
+    Picker(Option<PathBuf>),
+    /// Fewer were named where no one can choose: name the missing argument.
+    Missing(&'static str),
+}
+
+/// The [`StartupMode`] for `left` and `right`. `--check` never opens the
+/// Open screen, and neither does a session whose stdin or stdout is not a
+/// terminal (`interactive`).
+fn startup_mode(
+    left: Option<PathBuf>,
+    right: Option<PathBuf>,
+    check: bool,
+    interactive: bool,
+) -> StartupMode {
+    match (left, right) {
+        (Some(left), Some(right)) => StartupMode::Args(left, right),
+        (left, _) if interactive && !check => StartupMode::Picker(left),
+        (left, _) => StartupMode::Missing(if left.is_none() { "LEFT" } else { "RIGHT" }),
+    }
+}
+
+/// What a session opens on, and the exclusion matchers for its two roots.
+struct Opened {
+    target: crate::target::ComparisonTarget,
+    ignore: (crate::ignore::IgnoreMatcher, crate::ignore::IgnoreMatcher),
+}
+
+/// Resolve `left` and `right` into what a session opens on, or the error the
+/// terminal prints for them and the Open screen shows.
+fn open(startup: &crate::startup::Startup, left: &Path, right: &Path) -> Result<Opened, String> {
+    let target = crate::target::resolve(left, right).map_err(|error| error.to_string())?;
+    let ignore = match &target {
+        crate::target::ComparisonTarget::Directories { left, right } => startup
+            .ignore_matchers(left.clone(), right.clone())
+            .map_err(|error| format!("Invalid exclusion pattern: {error}"))?,
+        // Exclusion flags only shape a directory scan, so a file pair ignores
+        // them rather than failing a shell alias that always passes them.
+        crate::target::ComparisonTarget::Files(pair, _) => {
+            let no_exclusions = |root: &Path| {
+                crate::ignore::IgnoreMatcher::for_root(root.to_path_buf(), &[], true, &[])
+                    .expect("empty ignore matcher is valid")
+            };
+            (
+                no_exclusions(pair.left.path()),
+                no_exclusions(pair.right.path()),
+            )
+        }
+    };
+    Ok(Opened { target, ignore })
+}
+
+/// The session's [`App`] for what it opens on.
+fn build_app(opened: Opened, startup: crate::startup::Startup) -> App {
+    let Opened {
+        target,
+        ignore: (left_ignore, right_ignore),
+    } = opened;
+    match target {
+        crate::target::ComparisonTarget::Directories { left, right } => {
+            App::from_startup(left, right, left_ignore, right_ignore, startup)
+        }
+        crate::target::ComparisonTarget::Files(pair, loaded) => {
+            let mut app = App::from_startup(
+                pair.left.path().to_path_buf(),
+                pair.right.path().to_path_buf(),
+                left_ignore,
+                right_ignore,
+                startup.for_file_pair(),
+            );
+            app.open_file_pair(pair, loaded);
+            app
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
@@ -210,65 +324,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let (Some(left), Some(right)) = (args.left.clone(), args.right.clone()) else {
-        let missing = if args.left.is_none() { "LEFT" } else { "RIGHT" };
-        eprintln!("Error: Missing {missing} argument.");
-        std::process::exit(1);
-    };
-
-    let target = match crate::target::resolve(&left, &right) {
-        Ok(target) => target,
-        Err(error) => {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
-    };
-
     let check_updates = startup.update_check_due;
 
-    let mut app = match target {
-        crate::target::ComparisonTarget::Directories {
-            left: left_dir,
-            right: right_dir,
-        } => {
-            let (left_ignore, right_ignore) =
-                match startup.ignore_matchers(left_dir.clone(), right_dir.clone()) {
-                    Ok(matchers) => matchers,
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let (mut terminal, mut events, tx, mut app) =
+        match startup_mode(args.left, args.right, args.check, interactive) {
+            StartupMode::Missing(argument) => {
+                eprintln!("Error: Missing {argument} argument.");
+                std::process::exit(1);
+            }
+            StartupMode::Args(left, right) => {
+                let opened = match open(&startup, &left, &right) {
+                    Ok(opened) => opened,
                     Err(error) => {
-                        eprintln!("Invalid exclusion pattern: {error}");
+                        eprintln!("{error}");
                         std::process::exit(1);
                     }
                 };
-            App::from_startup(left_dir, right_dir, left_ignore, right_ignore, startup)
-        }
-        // Exclusion flags only shape a directory scan, so a file pair ignores
-        // them rather than failing a shell alias that always passes them.
-        crate::target::ComparisonTarget::Files(pair, loaded) => {
-            let (left, right) = (
-                pair.left.path().to_path_buf(),
-                pair.right.path().to_path_buf(),
-            );
-            let no_exclusions = |root: &std::path::Path| {
-                crate::ignore::IgnoreMatcher::for_root(root.to_path_buf(), &[], true, &[])
-                    .expect("empty ignore matcher is valid")
-            };
-            let (left_ignore, right_ignore) = (no_exclusions(&left), no_exclusions(&right));
-            let mut app = App::from_startup(
-                left,
-                right,
-                left_ignore,
-                right_ignore,
-                startup.for_file_pair(),
-            );
-            app.open_file_pair(pair, loaded);
-            app
-        }
-    };
-
-    // Initialize terminal safely
-    let mut terminal = setup_terminal(app.settings().mouse())?;
-
-    let (mut events, tx) = EventHandler::new(Duration::from_millis(250));
+                let app = build_app(opened, startup);
+                // Initialize terminal safely
+                let terminal = setup_terminal(app.settings().mouse())?;
+                let (events, tx) = EventHandler::new(Duration::from_millis(250));
+                (terminal, events, tx, app)
+            }
+            StartupMode::Picker(left) => {
+                // The same mouse choice the session's settings make below.
+                let mouse = crate::settings::resolve_mouse_enabled(
+                    startup.settings.mouse,
+                    startup.overrides.no_mouse,
+                );
+                let mut terminal = setup_terminal(mouse)?;
+                let (mut events, tx) = EventHandler::new(Duration::from_millis(250));
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                let state = picker::PickerState::new(left.as_deref(), &cwd);
+                let theme = theme::Theme::for_choice(startup.settings.theme);
+                let picked = run_picker(&mut terminal, &mut events, state, theme, |l, r| {
+                    open(&startup, l, r)
+                })
+                .await;
+                match picked {
+                    Ok(Some(opened)) => (terminal, events, tx, build_app(opened, startup)),
+                    Ok(None) => {
+                        restore_terminal(&mut terminal);
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        restore_terminal(&mut terminal);
+                        return Err(error);
+                    }
+                }
+            }
+        };
 
     // `Startup` read the last check once: its version for the hint, its time
     // for whether a check is due today. A due check refreshes both.
@@ -292,14 +398,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let res = run_app(&mut terminal, &mut app, &mut events, tx.clone()).await;
 
     // Restore terminal unconditionally
+    restore_terminal(&mut terminal);
+
+    res
+}
+
+/// Leave raw mode, the alternate screen, and mouse capture: every way out of
+/// the TUI ends here.
+fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) {
     let _ = disable_raw_mode();
     let _ = execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
         crossterm::event::DisableMouseCapture
     );
-
-    res
 }
 
 fn setup_terminal(
@@ -487,6 +599,94 @@ mod tests {
         let (msg, is_error) = app.status_toast().expect("status toast");
         assert!(is_error);
         assert!(msg.contains("permission denied"));
+    }
+
+    #[test]
+    fn the_open_screen_opens_only_when_someone_can_choose() {
+        let (a, b) = (PathBuf::from("a"), PathBuf::from("b"));
+        assert_eq!(
+            startup_mode(Some(a.clone()), Some(b.clone()), false, true),
+            StartupMode::Args(a.clone(), b.clone())
+        );
+        assert_eq!(
+            startup_mode(None, None, false, true),
+            StartupMode::Picker(None)
+        );
+        assert_eq!(
+            startup_mode(Some(a.clone()), None, false, true),
+            StartupMode::Picker(Some(a.clone()))
+        );
+        assert_eq!(
+            startup_mode(None, None, false, false),
+            StartupMode::Missing("LEFT"),
+            "no terminal to choose on"
+        );
+        assert_eq!(
+            startup_mode(Some(a.clone()), None, false, false),
+            StartupMode::Missing("RIGHT")
+        );
+        assert_eq!(
+            startup_mode(Some(a), None, true, true),
+            StartupMode::Missing("RIGHT"),
+            "--check never opens it"
+        );
+    }
+
+    /// The Open screen's loop draws, shows a refused pair's error, and hands
+    /// back the pair `open` accepts; Esc hands back nothing.
+    #[tokio::test]
+    async fn the_open_screen_loop_returns_the_pair_it_opens() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::backend::TestBackend;
+        let press = |code| AppEvent::Terminal(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        let dir = tempdir().unwrap();
+        let startup = crate::startup::Startup::for_test();
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+
+        let (mut events, tx) = EventHandler::new(Duration::from_secs(60));
+        let state = picker::PickerState::new(None, &dir.path().join("missing"));
+        for code in [KeyCode::Enter, KeyCode::Enter, KeyCode::Esc] {
+            tx.send(press(code)).await.unwrap();
+        }
+        let picked = run_picker(
+            &mut terminal,
+            &mut events,
+            state,
+            crate::theme::Theme::DARK,
+            |l, r| open(&startup, l, r),
+        )
+        .await
+        .unwrap();
+        assert!(picked.is_none());
+        let frame: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(frame.contains("duodiff - Open"));
+        assert!(frame.contains("Cannot open"), "the refused pair's error");
+
+        let (mut events, tx) = EventHandler::new(Duration::from_secs(60));
+        let state = picker::PickerState::new(None, dir.path());
+        for code in [KeyCode::Enter, KeyCode::Enter] {
+            tx.send(press(code)).await.unwrap();
+        }
+        let picked = run_picker(
+            &mut terminal,
+            &mut events,
+            state,
+            crate::theme::Theme::DARK,
+            |l, r| open(&startup, l, r),
+        )
+        .await
+        .unwrap()
+        .expect("both fields name the directory");
+        assert!(matches!(
+            picked.target,
+            crate::target::ComparisonTarget::Directories { .. }
+        ));
     }
 
     #[tokio::test]

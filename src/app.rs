@@ -32,6 +32,22 @@ use ratatui::layout::Rect;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+/// `path` with `home` shown as `~`, as [`App::display_path_with_home_tilde`]
+/// shows it, for a caller that already knows the home directory.
+pub(crate) fn display_path_with_tilde(path: &Path, home: Option<&Path>) -> String {
+    if let Some(home) = home {
+        if let Ok(rest) = path.strip_prefix(home) {
+            return if rest.as_os_str().is_empty() {
+                "~".to_string()
+            } else {
+                let rest = rest.to_string_lossy().replace('\\', "/");
+                format!("~/{rest}")
+            };
+        }
+    }
+    path.display().to_string()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ViewMode {
     DirectoryTree,
@@ -677,17 +693,7 @@ impl App {
     /// Replace the current user's home directory with `~` for status text
     /// and confirmation dialogs.
     pub(crate) fn display_path_with_home_tilde(path: &Path) -> String {
-        if let Some(home) = crate::settings::AppSettings::home_dir() {
-            if let Ok(rest) = path.strip_prefix(&home) {
-                return if rest.as_os_str().is_empty() {
-                    "~".to_string()
-                } else {
-                    let rest = rest.to_string_lossy().replace('\\', "/");
-                    format!("~/{rest}")
-                };
-            }
-        }
-        path.display().to_string()
+        display_path_with_tilde(path, crate::settings::AppSettings::home_dir().as_deref())
     }
 
     /// The currently selected filtered row, if any.

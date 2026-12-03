@@ -505,6 +505,28 @@ pub struct DiffView<'a> {
     pub right_read_only: bool,
 }
 
+/// The Open screen, borrowed from its state: the screen shown before a
+/// session has an [`App`].
+#[derive(Clone, Debug)]
+pub struct PickerView<'a> {
+    pub fields: crate::side::Pair<&'a crate::text_input::TextInput>,
+    pub focus: Side,
+    pub candidates: &'a [String],
+    pub error: Option<&'a str>,
+    pub theme: Theme,
+}
+
+/// Borrow the Open screen for one frame.
+pub fn picker(state: &crate::picker::PickerState, theme: Theme) -> PickerView<'_> {
+    PickerView {
+        fields: crate::side::Pair::from_fn(|side| state.field(side)),
+        focus: state.focus(),
+        candidates: state.candidates(),
+        error: state.error(),
+        theme,
+    }
+}
+
 pub fn assemble(app: &App) -> ScreenView<'_> {
     let base = match app.view_mode() {
         ViewMode::DirectoryTree => BaseScreenView::DirectoryTree(tree(app)),

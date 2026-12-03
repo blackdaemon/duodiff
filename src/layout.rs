@@ -204,6 +204,11 @@ pub fn help_body_layout(view: &HelpView<'_>, body: Rect) -> HelpBodyLayout {
     }
 }
 
+/// Geometry of the Open screen: a one-row footer of its keys.
+pub fn open_layout(area: Rect) -> ScreenLayout {
+    screen_layout(0, 1, area)
+}
+
 /// One row of top bar, `footer_rows` of footer, and `min_body` rows of
 /// content the footer may not eat into.
 fn screen_layout(min_body: u16, footer_rows: u16, area: Rect) -> ScreenLayout {

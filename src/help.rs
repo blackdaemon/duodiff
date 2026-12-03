@@ -327,7 +327,11 @@ Actions
   Tab            (inside Help) open the topic index list
   {jump}(inside Help) jump straight to a topic
   j / k, Down / Up
-                 (inside Help) scroll the topic, or move in the index",
+                 (inside Help) scroll the topic, or move in the index
+
+  Started with fewer than two paths, duodiff opens the Open screen first:
+  type each path (Tab completes it), Enter moves to Right and then
+  compares, Up/Down switch fields, and Esc or Ctrl+C quits.",
             help = help_line_key(keymap, Command::Help),
             quit_or_back = help_key_col(
                 &format!(
