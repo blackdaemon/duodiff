@@ -20,12 +20,14 @@ use unicode_width::UnicodeWidthStr;
 mod config;
 mod file_diff;
 mod help;
+mod open;
 mod overlay;
 mod tree;
 
 use config::draw_config_screen;
 pub use file_diff::draw_diff_content;
 use help::draw_help_screen;
+pub use open::draw_picker;
 use overlay::{draw_confirm_content, draw_palette_content, ClearOverlay};
 use tree::{
     detail_line, draw_inline_panel, draw_tree_content, filter_input_line, format_tree_summary,
