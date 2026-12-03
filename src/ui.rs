@@ -1106,9 +1106,9 @@ fn push_diff_display_cells(
 }
 
 /// Paint the inline File Diff panel below the Directory Tree panes: a
-/// bordered box with a placeholder, an unsupported-file message, or the same
-/// diff content full-screen File Diff paints, windowed to the panel's own
-/// height (ADR-0008).
+/// bordered box with a placeholder (loading, or no file selected), an
+/// unsupported-file message, or the same diff content full-screen File Diff
+/// paints, windowed to the panel's own height (ADR-0008).
 fn draw_inline_panel(
     f: &mut Frame,
     view: &crate::view::InlinePanelView<'_>,
@@ -1122,6 +1122,13 @@ fn draw_inline_panel(
     let inner = block.inner(area);
     f.render_widget(block, area);
     match view {
+        crate::view::InlinePanelView::NoFile => {
+            let line = Line::from(Span::styled(
+                "Select a file to see its diff",
+                Style::default().fg(theme.dim),
+            ));
+            f.render_widget(Paragraph::new(line), inner);
+        }
         crate::view::InlinePanelView::Loading => {
             let line = Line::from(Span::styled("Loading…", Style::default().fg(theme.dim)));
             f.render_widget(Paragraph::new(line), inner);
@@ -2436,6 +2443,32 @@ mod tests {
         let ready = format!("{:?}", terminal.backend().buffer());
         assert!(ready.contains("left"), "{ready}");
         assert!(ready.contains("right"), "{ready}");
+    }
+
+    /// A directory row keeps the enabled panel on screen with a placeholder,
+    /// so moving through the tree does not make it vanish and reappear.
+    #[test]
+    fn test_draw_tree_content_keeps_the_inline_panel_on_a_directory_row() {
+        let backend = TestBackend::new(120, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+        app.directory_tree_mut()
+            .set_flat_rows(vec![crate::app::FlatRow {
+                relative_path: PathBuf::from("sub"),
+                name: "sub".to_string(),
+                left: Some(crate::test_support::file_info(true)),
+                right: Some(crate::test_support::file_info(true)),
+                ..Default::default()
+            }]);
+        app.apply_filter();
+        app.toggle_inline_file_diff();
+        app.sync_inline_file_diff();
+
+        draw_frame(&mut terminal, &mut app);
+        let buffer = format!("{:?}", terminal.backend().buffer());
+        assert!(buffer.contains("File Diff"), "{buffer}");
+        assert!(buffer.contains("Select a file to see its diff"), "{buffer}");
     }
 
     #[test]

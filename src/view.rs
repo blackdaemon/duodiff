@@ -152,6 +152,8 @@ pub struct TreeScreenView<'a> {
 /// [`crate::app::InlineFileDiffState`].
 #[derive(Debug)]
 pub enum InlinePanelView<'a> {
+    /// The selected row is a directory, or nothing is selected.
+    NoFile,
     Loading,
     /// The selected file could not be opened in the built-in diff.
     Unsupported(&'a str),
@@ -831,6 +833,7 @@ fn inline_panel(app: &App) -> Option<InlinePanelView<'_>> {
     use crate::app::InlineFileDiffState;
     match app.inline_file_diff_state() {
         InlineFileDiffState::Hidden => None,
+        InlineFileDiffState::NoFile => Some(InlinePanelView::NoFile),
         InlineFileDiffState::Loading => Some(InlinePanelView::Loading),
         InlineFileDiffState::Unsupported(message) => Some(InlinePanelView::Unsupported(message)),
         InlineFileDiffState::Ready => Some(InlinePanelView::Ready {

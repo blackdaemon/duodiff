@@ -835,8 +835,11 @@ impl App {
     /// What the inline File Diff panel below the Directory Tree panes should
     /// show for the selected row.
     pub(crate) fn inline_file_diff_state(&self) -> InlineFileDiffState<'_> {
-        let Some(row) = self.inline_wanted_row() else {
+        if !self.inline_panel.is_enabled() || self.view_mode() != ViewMode::DirectoryTree {
             return InlineFileDiffState::Hidden;
+        }
+        let Some(row) = self.inline_wanted_row() else {
+            return InlineFileDiffState::NoFile;
         };
         if let Some(message) = self.inline_panel.error_for(row) {
             return InlineFileDiffState::Unsupported(message);
@@ -1483,7 +1486,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_state_is_hidden_until_enabled_and_stays_hidden_for_a_directory() {
+    fn inline_state_is_hidden_until_enabled_and_stays_up_for_a_directory() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "left\n").unwrap();
         let mut app = inline_app(dir.path(), dir.path());
@@ -1502,8 +1505,12 @@ mod tests {
         app.sync_inline_file_diff();
         assert_eq!(
             app.inline_file_diff_state(),
-            InlineFileDiffState::Hidden,
-            "a directory row has no inline panel"
+            InlineFileDiffState::NoFile,
+            "a directory row keeps the panel up, with nothing to diff"
+        );
+        assert!(
+            app.file_diff.opened_row().is_none(),
+            "a directory row closes the session"
         );
     }
 

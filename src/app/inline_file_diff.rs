@@ -9,9 +9,12 @@ use super::FlatRow;
 /// What the inline File Diff panel shows for the selected Directory Tree row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InlineFileDiffState<'a> {
-    /// No panel: disabled, a directory row, nothing selected, or a different
-    /// screen.
+    /// No panel: disabled, or a different screen.
     Hidden,
+    /// The panel stays up, with nothing to diff: the selected row is a
+    /// directory, or nothing is selected. Kept on screen so moving through
+    /// the tree does not make the panel flicker in and out.
+    NoFile,
     Loading,
     /// The selected file could not be opened in the built-in diff.
     Unsupported(&'a str),
