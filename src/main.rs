@@ -119,7 +119,7 @@ where
         // already shows a requested scan in flight. Watch before scanning,
         // so a change made while the scan reads is not missed.
         watch::run_requests(app, &mut watching, &tx);
-        scan::run_requests::<terminal::RealTerminalGuard>(app, &tx);
+        scan::run_requests::<terminal::RealTerminalGuard>(app, &tx, watching.ready());
         // Keep the inline File Diff panel's session matching the selected
         // Directory Tree row before the load it may just have queued runs
         // (ADR-0008); frame preparation itself must not start loads.
@@ -175,6 +175,12 @@ where
                 }
                 AppEvent::WatchFailed(message) => {
                     app.set_status(format!("Cannot watch for changes: {message}"), true);
+                }
+                AppEvent::NotWatched(dirs) => {
+                    app.report_not_watched(&dirs);
+                }
+                AppEvent::WatchTooSlow(dir) => {
+                    app.report_watch_too_slow(&dir);
                 }
                 AppEvent::Tick => {
                     app.scan_mut().tick();
@@ -372,6 +378,7 @@ mod tests {
             crate::ignore::IgnoreMatcher::default(),
             crate::ignore::IgnoreMatcher::default(),
             7,
+            None,
             tx,
         );
 

@@ -204,8 +204,9 @@ pub(crate) fn common_ancestor(a: &std::path::Path, b: &std::path::Path) -> PathB
 
 /// Start `job` as scan `generation`, superseding any in flight: walk `left`
 /// and `right` on a blocking thread, reporting progress and then the aligned
-/// tree, tagged with `generation`. Only the event loop starts a scan, for what
-/// [`ScanState::take_next`] hands it.
+/// tree, tagged with `generation`. The walk waits for `watch_ready`, so a
+/// change made while it reads is watched for. Only the event loop
+/// starts a scan, for what [`ScanState::take_next`] hands it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
     job: ScanJob,
@@ -215,6 +216,7 @@ pub(crate) fn start(
     mut left_ignore: crate::ignore::IgnoreMatcher,
     mut right_ignore: crate::ignore::IgnoreMatcher,
     generation: u64,
+    watch_ready: Option<crate::watch::WatchReady>,
     tx: tokio::sync::mpsc::Sender<AppEvent>,
 ) {
     let path = match &job {
@@ -236,6 +238,9 @@ pub(crate) fn start(
     });
 
     tokio::spawn(async move {
+        if let Some(ready) = &watch_ready {
+            ready.wait().await;
+        }
         let root = tokio::task::spawn_blocking(move || {
             let mut on_progress = |count: usize| {
                 let _ = prog_tx.try_send(count);
@@ -286,10 +291,11 @@ pub(crate) fn start(
 }
 
 /// Carry out what changes left for the event loop: switch the terminal's
-/// mouse capture, and start the next scan.
+/// mouse capture, and start the next scan, which waits for `watch_ready`.
 pub(crate) fn run_requests<G: crate::terminal::TerminalGuard>(
     app: &mut App,
     tx: &tokio::sync::mpsc::Sender<AppEvent>,
+    watch_ready: Option<crate::watch::WatchReady>,
 ) {
     if let Some(on) = app.take_mouse_capture() {
         if let Err(error) = G::set_mouse_capture(on) {
@@ -307,6 +313,7 @@ pub(crate) fn run_requests<G: crate::terminal::TerminalGuard>(
             left_ignore.clone(),
             right_ignore.clone(),
             generation,
+            watch_ready,
             tx.clone(),
         );
     }
@@ -486,6 +493,76 @@ mod tests {
         assert_eq!(scan.take_next(), None);
     }
 
+    /// Start a full scan of two empty folders that waits for watches on the
+    /// left one, being set up, for at most `budget`.
+    fn start_waiting_scan(
+        budget: std::time::Duration,
+    ) -> (
+        tokio::sync::mpsc::Receiver<AppEvent>,
+        crate::watch::PendingSetup,
+        [tempfile::TempDir; 2],
+    ) {
+        let (left, right) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (tx, rx) = tokio::sync::mpsc::channel(10);
+        let (ready, setup) = crate::watch::pending_setup(left.path(), budget, tx.clone());
+        start(
+            ScanJob::Full,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            false,
+            crate::ignore::IgnoreMatcher::default(),
+            crate::ignore::IgnoreMatcher::default(),
+            1,
+            Some(ready),
+            tx,
+        );
+        (rx, setup, [left, right])
+    }
+
+    /// The scan reads only once the watches are in place, so it misses no
+    /// change, and the watches are kept.
+    #[tokio::test]
+    async fn a_scan_walks_only_once_the_watches_are_in_place() {
+        let (mut rx, setup, _dirs) = start_waiting_scan(std::time::Duration::from_secs(30));
+
+        let early = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await;
+        assert!(early.is_err(), "the scan waits for the watches: {early:?}");
+
+        assert!(setup.finish(), "watches set up in time are kept");
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the scan runs once the watches are ready");
+        assert!(
+            matches!(event, Some(AppEvent::ScanFinished { generation: 1, .. })),
+            "{event:?}"
+        );
+    }
+
+    /// Watches that take longer than the budget do not hold the scan back:
+    /// the user is told the folder is not watched, and they are dropped when
+    /// they are done, since the scan did not wait.
+    #[tokio::test]
+    async fn a_scan_goes_ahead_without_watches_that_take_too_long() {
+        let (mut rx, setup, dirs) = start_waiting_scan(std::time::Duration::from_millis(100));
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the budget is spent");
+        assert!(
+            matches!(&event, Some(AppEvent::WatchTooSlow(dir)) if dir == dirs[0].path()),
+            "{event:?}"
+        );
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the scan runs without the watches");
+        assert!(
+            matches!(event, Some(AppEvent::ScanFinished { .. })),
+            "{event:?}"
+        );
+        assert!(!setup.finish(), "watches set up too late are dropped");
+        assert!(rx.try_recv().is_err(), "nothing more is reported");
+    }
+
     /// A scan of one directory hands back that directory, for the tree to
     /// graft, rather than a whole tree.
     #[tokio::test]
@@ -503,6 +580,7 @@ mod tests {
             crate::ignore::IgnoreMatcher::default(),
             crate::ignore::IgnoreMatcher::default(),
             3,
+            None,
             tx,
         );
 
@@ -587,7 +665,7 @@ mod tests {
         let before = app.scan().generation();
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
 
-        run_requests::<crate::test_support::RecordingTerminalGuard>(&mut app, &tx);
+        run_requests::<crate::test_support::RecordingTerminalGuard>(&mut app, &tx, None);
 
         assert_eq!(app.scan().generation(), before + 1);
         assert_eq!(app.take_pending(), (None, None));
@@ -609,7 +687,7 @@ mod tests {
 
         select_config_row(&mut app, app::ConfigRowKind::Mouse);
         app.config_gesture(crate::app::ConfigGesture::Activate);
-        run_requests::<RecordingTerminalGuard>(&mut app, &tx);
+        run_requests::<RecordingTerminalGuard>(&mut app, &tx, None);
 
         assert_eq!(RecordingTerminalGuard::log(), ["mouse_capture(false)"]);
         assert!(!app.settings().mouse());
@@ -633,7 +711,7 @@ mod tests {
 
         select_config_row(&mut app, app::ConfigRowKind::Mouse);
         app.config_gesture(crate::app::ConfigGesture::Activate);
-        run_requests::<Refusing>(&mut app, &tx);
+        run_requests::<Refusing>(&mut app, &tx, None);
 
         assert!(app.settings().mouse(), "capture is still on");
         assert!(!app.saved_settings().mouse, "the choice is still saved");

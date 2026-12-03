@@ -49,6 +49,12 @@ pub enum AppEvent {
     /// The watcher stopped reporting some changes, such as a new directory
     /// past the system's watch limit. Sent once per watcher.
     WatchFailed(String),
+    /// These directories are on a network filesystem, named with its type,
+    /// and are not watched: changes made on the server would go unreported.
+    NotWatched(Vec<(std::path::PathBuf, String)>),
+    /// Setting up the watches for this directory took so long that a scan
+    /// went ahead without them: it is not watched.
+    WatchTooSlow(std::path::PathBuf),
     Tick,
     UpdateCheckOutcome(crate::upgrade::UpdateCheckOutcome),
 }
