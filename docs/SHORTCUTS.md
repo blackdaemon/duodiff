@@ -68,10 +68,10 @@ Each pane's bottom border shows the selected row as `n/N` among currently visibl
 | `N` / `Alt+Down` | Jump to the next difference in tree order, expanding the directories above it, and wrap around at the end. A stop is an entry the diffs-only filter keeps, except a directory present on both sides (its `≠` only repeats its children's); a one-sided directory is one stop, not one per entry inside it. Unverified (`≈`) rows are not stops. While a filter is applied, the jump stays within the listed rows. |
 | `P` / `Alt+Up` | Jump to the previous difference, the same way. |
 | `Tab` | Switch focus between the Left and Right panes |
-
-The selection keeps `scrolloff` rows (default 5) visible above and below it as it moves; see [Configuration](CONFIGURATION.md).
 | `1` | Focus the Left pane directly |
 | `2` | Focus the Right pane directly |
+
+The selection keeps `scrolloff` rows (default 5) visible above and below it as it moves; see [Configuration](CONFIGURATION.md).
 
 ### Actions
 
