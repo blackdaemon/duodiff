@@ -68,12 +68,12 @@ Each pane's bottom border shows the selected row as `n/N` among currently visibl
 | `N` / `Alt+Down` | Jump to the next difference in tree order, expanding the directories above it, and wrap around at the end. A stop is an entry the diffs-only filter keeps, except a directory present on both sides (its `≠` only repeats its children's); a one-sided directory is one stop, not one per entry inside it. Unverified (`≈`) rows are not stops. While a filter is applied, the jump stays within the listed rows. |
 | `P` / `Alt+Up` | Jump to the previous difference, the same way. |
 | `Tab` / `Shift+Tab` | Cycle focus forward / backward: Left pane, Right pane, then the inline File Diff panel while it is shown |
-
-The selection keeps `scrolloff` rows (default 5) visible above and below it as it moves; see [Configuration](CONFIGURATION.md).
 | `1` | Focus the Left pane directly |
 | `2` | Focus the Right pane directly |
 | `3` | Focus the inline File Diff panel directly, or click it. Focused, it answers the [File Diff keys](#2-file-diff-view) — scroll, stage, undo, save, copy, wrap, context, external tools — and the Directory Tree's keys File Diff does not use (`i`, `Tab`, `1`, `2`, `J`, `K`). Where both use a key, File Diff's meaning wins: `s` saves, `N`/`P` jump between change blocks. `q` / `Esc` return focus to the tree pane. While the panel holds staged changes, moving the selection off its row, hiding the panel, quitting, or swapping asks first — Save, Discard, or Cancel. Cancel selects the staged row again, clearing a filter that hides it. A re-scan keeps the staged changes, and copies in the tree wait until they are saved or discarded. |
 | `J` / `K` | Move the other pane down / up. From a tree pane, scroll the inline File Diff panel. From the panel, or when the panel shows nothing, move the tree selection; the panel then keeps focus on the next file it shows, so stepping past directories needs no extra key. |
+
+The selection keeps `scrolloff` rows (default 5) visible above and below it as it moves; see [Configuration](CONFIGURATION.md).
 
 ### Actions
 
