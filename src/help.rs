@@ -123,7 +123,7 @@ Row states
   =              no difference found by the active scan mode
   ≈              content unverified — the bytes were not compared
                  (Fast mode: sizes match but timestamps differ;
-                  Precise mode: a side could not be read or hashed)
+                  Precise mode: a side could not be read)
   ≠              a difference the scan established
   < / >          present on the left / right side only
   !              one side is a file, the other a directory
