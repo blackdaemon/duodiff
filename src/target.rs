@@ -216,6 +216,10 @@ pub enum StartupError {
     DirectoryWithoutFile { directory: PathBuf, other: PathBuf },
     /// The path exists but could not be read or shown in the built-in diff.
     Unreadable { path: PathBuf, cause: String },
+    /// Both arguments name one directory, however each is spelled.
+    SameDirectory { left: PathBuf, right: PathBuf },
+    /// Both arguments name one file, however each is spelled.
+    SameFile { left: PathBuf, right: PathBuf },
 }
 
 impl std::fmt::Display for StartupError {
@@ -240,6 +244,22 @@ impl std::fmt::Display for StartupError {
             Self::Unreadable { path, cause } => {
                 (format!("Cannot open '{}'", path.display()), cause.clone())
             }
+            Self::SameDirectory { left, right } => (
+                format!(
+                    "Cannot compare '{}' with '{}'",
+                    left.display(),
+                    right.display()
+                ),
+                "both name the same directory".to_string(),
+            ),
+            Self::SameFile { left, right } => (
+                format!(
+                    "Cannot compare '{}' with '{}'",
+                    left.display(),
+                    right.display()
+                ),
+                "both name the same file".to_string(),
+            ),
         };
         write!(f, "Error: {what}\nCause: {cause}")
     }
@@ -274,6 +294,16 @@ fn classify(path: &Path) -> Result<ArgKind, StartupError> {
             path: path.to_path_buf(),
             cause: error.to_string(),
         }),
+    }
+}
+
+/// Whether `left` and `right` are one directory or file, however each is
+/// spelled: `.` and its absolute path, or a symlink and what it points to.
+/// Comparing a path with itself shows nothing, so it is refused.
+fn is_same_path(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
     }
 }
 
@@ -335,6 +365,12 @@ fn side(path: PathBuf) -> Result<(FileSide, LoadedText), StartupError> {
 pub fn resolve(left: &Path, right: &Path) -> Result<ComparisonTarget, StartupError> {
     let (left, right) = match (classify(left)?, classify(right)?) {
         (ArgKind::Directory, ArgKind::Directory) => {
+            if is_same_path(left, right) {
+                return Err(StartupError::SameDirectory {
+                    left: left.to_path_buf(),
+                    right: right.to_path_buf(),
+                });
+            }
             return Ok(ComparisonTarget::Directories {
                 left: left.to_path_buf(),
                 right: right.to_path_buf(),
@@ -360,6 +396,9 @@ pub fn resolve(left: &Path, right: &Path) -> Result<ComparisonTarget, StartupErr
         }
         _ => (left.to_path_buf(), right.to_path_buf()),
     };
+    if is_same_path(&left, &right) {
+        return Err(StartupError::SameFile { left, right });
+    }
     let (left, left_loaded) = side(left)?;
     let (right, right_loaded) = side(right)?;
     Ok(ComparisonTarget::Files(
@@ -406,6 +445,71 @@ mod tests {
                 assert_eq!(r, right.path());
             }
             other => panic!("expected directories, got {other:?}"),
+        }
+    }
+
+    /// A directory compared with itself shows nothing, however the second
+    /// argument spells it.
+    #[test]
+    fn a_directory_is_not_compared_with_itself() {
+        let dir = tempdir().unwrap();
+        let respelled = dir.path().join(".");
+
+        for right in [dir.path(), respelled.as_path()] {
+            let error = resolve(dir.path(), right).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!(
+                    "Error: Cannot compare '{}' with '{}'\n\
+                     Cause: both name the same directory",
+                    dir.path().display(),
+                    right.display()
+                )
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_the_other_directory_is_the_same_directory() {
+        let dir = tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        let link = dir.path().join("link");
+        fs::create_dir(&tree).unwrap();
+        std::os::unix::fs::symlink(&tree, &link).unwrap();
+
+        let error = resolve(&link, &tree).unwrap_err();
+
+        assert!(
+            matches!(error, StartupError::SameDirectory { .. }),
+            "{error}"
+        );
+    }
+
+    /// The same file twice, named directly or through its directory, is
+    /// refused before either side is read.
+    #[test]
+    fn a_file_is_not_compared_with_itself() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        fs::write(&file, "a\n").unwrap();
+
+        let error = resolve(&file, &file).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!(
+                "Error: Cannot compare '{0}' with '{0}'\nCause: both name the same file",
+                file.display()
+            )
+        );
+
+        let error = resolve(dir.path(), &file).unwrap_err();
+        match error {
+            StartupError::SameFile { left, right } => {
+                assert_eq!(left, dir.path().join("notes.txt"));
+                assert_eq!(right, file);
+            }
+            other => panic!("expected the same file, got {other}"),
         }
     }
 
