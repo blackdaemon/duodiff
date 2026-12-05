@@ -49,7 +49,8 @@ name inside it, as `diff` does. `/dev/null` loads as an empty side and a pipe
 such as `<(cmd)` is read once, so `duodiff` also works as
 `git difftool --no-prompt -x duodiff`. A side that cannot be written — the null
 device, a pipe, or a file you lack permission for — is marked `read-only` and
-refuses staging, saving, and copying into it.
+refuses staging, saving, and copying into it. Two arguments that name the same
+directory or file, such as `.` and its full path, are refused.
 
 `i` shows the same File Diff, read-only, in a panel below the Directory Tree's
 panes, following the selected file row; `{` / `}` resize it. `Enter` on that row
