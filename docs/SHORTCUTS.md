@@ -27,7 +27,7 @@ Started without two paths on a terminal — `duodiff`, or `duodiff <left>` — `
 | *(typing)* | Edit the focused path; `q` is typed like any other letter. `~` is your home directory. |
 | `Tab` | Complete the path from what is on disk. One match fills in; several fill in as far as they agree and are listed below the field. Dotfiles match only after a `.`. |
 | `Up` / `Down` / `Shift+Tab` | Move between the Left and Right fields. |
-| `Enter` | On Left, move to Right; on Right, compare the two paths. |
+| `Enter` | On Left, move to Right; on Right, compare the two paths. Two fields naming the same directory or file stay on the screen until one changes. |
 | `Esc` / `Ctrl+C` | Quit. |
 
 ---

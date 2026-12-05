@@ -139,6 +139,15 @@ impl PickerState {
             return PickerOutcome::Continue;
         }
         let paths = Pair::from_fn(|side| self.expand(self.fields.side(side)));
+        if let Some(same) = same_path(&paths.left, &paths.right) {
+            // Stay on the field Enter was pressed in: one of the two has to change.
+            self.error = Some(format!(
+                "Error: Cannot compare '{}' with '{}'\nCause: both name the same {same}",
+                self.fields.left.trim(),
+                self.fields.right.trim()
+            ));
+            return PickerOutcome::Continue;
+        }
         match validate(&paths.left, &paths.right) {
             Ok(target) => PickerOutcome::Done(target),
             Err(error) => {
@@ -228,6 +237,15 @@ impl PickerState {
             }
         }
     }
+}
+
+/// `Some("directory")` or `Some("file")` when `left` and `right` are one
+/// entry on disk, however each is spelled: comparing it with itself shows
+/// nothing, so the Open screen does not leave for it.
+fn same_path(left: &Path, right: &Path) -> Option<&'static str> {
+    let left = std::fs::canonicalize(left).ok()?;
+    let right = std::fs::canonicalize(right).ok()?;
+    (left == right).then(|| if left.is_dir() { "directory" } else { "file" })
 }
 
 /// How the Open screen names a field.
@@ -365,12 +383,65 @@ mod tests {
 
         assert_eq!(press(&mut state, KeyCode::Enter), PickerOutcome::Continue);
         assert_eq!(state.focus(), Side::Right);
-        let expected = cwd.path().to_path_buf();
+        fs::create_dir(cwd.path().join("other")).unwrap();
+        type_text(&mut state, "other");
         assert_eq!(
             press(&mut state, KeyCode::Enter),
-            PickerOutcome::Done((expected.clone(), expected)),
+            PickerOutcome::Done((cwd.path().to_path_buf(), cwd.path().join("other"))),
             "both fields compare, without their trailing separator"
         );
+    }
+
+    /// Enter in the Right field does not leave for one directory or file on
+    /// both sides, however each is spelled; Enter in the Left field only
+    /// moves on.
+    #[test]
+    fn the_same_path_on_both_sides_is_refused_on_compare() {
+        let cwd = tempdir().unwrap();
+        let mut state = picker_in(cwd.path());
+        let never = |_: &Path, _: &Path| -> Result<(), String> {
+            unreachable!("the same path is never validated")
+        };
+
+        assert_eq!(
+            state.handle_key(key(KeyCode::Enter), never),
+            PickerOutcome::Continue
+        );
+        assert_eq!(state.error(), None, "Enter in the Left field only moves on");
+        assert_eq!(
+            state.handle_key(key(KeyCode::Enter), never),
+            PickerOutcome::Continue
+        );
+        let shown = state.field(Side::Left).to_string();
+        assert_eq!(
+            state.error(),
+            Some(
+                format!(
+                    "Error: Cannot compare '{shown}' with '{shown}'\n\
+                     Cause: both name the same directory"
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(state.focus(), Side::Right, "typing stays where Enter was");
+
+        type_text(&mut state, ".");
+        assert_eq!(state.error(), None, "the next edit clears it");
+        state.handle_key(key(KeyCode::Enter), never);
+        assert!(
+            state.error().unwrap().ends_with("the same directory"),
+            "a trailing `.` is still the same directory"
+        );
+
+        let file = format!("{shown}notes.txt");
+        fs::write(cwd.path().join("notes.txt"), "").unwrap();
+        for side in Side::BOTH {
+            state.focus_on(side);
+            clear_focused(&mut state);
+            type_text(&mut state, &file);
+        }
+        state.handle_key(key(KeyCode::Enter), never);
+        assert!(state.error().unwrap().ends_with("both name the same file"));
     }
 
     #[test]
@@ -472,10 +543,10 @@ mod tests {
 
         press(&mut state, KeyCode::Down);
         clear_focused(&mut state);
-        type_text(&mut state, "~/work");
+        type_text(&mut state, "~");
         assert_eq!(
             press(&mut state, KeyCode::Enter),
-            PickerOutcome::Done((home.path().join("work"), home.path().join("work")))
+            PickerOutcome::Done((home.path().join("work"), home.path().to_path_buf()))
         );
     }
 

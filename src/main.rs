@@ -669,10 +669,10 @@ mod tests {
         assert!(frame.contains("Cannot open"), "the refused pair's error");
 
         let (mut events, tx) = EventHandler::new(Duration::from_secs(60));
-        let state = picker::PickerState::new(None, dir.path());
-        for code in [KeyCode::Enter, KeyCode::Enter] {
-            tx.send(press(code)).await.unwrap();
-        }
+        let left = dir.path().join("left");
+        std::fs::create_dir(&left).unwrap();
+        let state = picker::PickerState::new(Some(&left), dir.path());
+        tx.send(press(KeyCode::Enter)).await.unwrap();
         let picked = run_picker(
             &mut terminal,
             &mut events,
@@ -682,7 +682,7 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("both fields name the directory");
+        .expect("the fields name two directories");
         assert!(matches!(
             picked.target,
             crate::target::ComparisonTarget::Directories { .. }
