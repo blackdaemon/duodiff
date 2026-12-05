@@ -51,6 +51,10 @@ such as `<(cmd)` is read once, so `duodiff` also works as
 device, a pipe, or a file you lack permission for — is marked `read-only` and
 refuses staging, saving, and copying into it.
 
+`i` shows the same File Diff, read-only, in a panel below the Directory Tree's
+panes, following the selected file row; `{` / `}` resize it. `Enter` on that row
+opens it full-screen without reading the file again.
+
 ## Sync
 
 Copy a file or a whole directory between panes with `L` / `R`, or copy one

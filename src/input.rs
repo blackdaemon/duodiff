@@ -495,6 +495,7 @@ where
             }
             Some(
                 HitTarget::Palette
+                | HitTarget::InlinePanel
                 | HitTarget::Modal
                 | HitTarget::ConfirmClose
                 | HitTarget::Loading,
@@ -521,6 +522,14 @@ where
                 return Ok(());
             }
             match (app.view_mode(), down) {
+                // Over the inline File Diff panel the wheel scrolls the diff
+                // it shows, which full-screen File Diff then opens at.
+                (app::ViewMode::DirectoryTree, true) if hit == Some(HitTarget::InlinePanel) => {
+                    app.diff_mut().scroll_down()
+                }
+                (app::ViewMode::DirectoryTree, false) if hit == Some(HitTarget::InlinePanel) => {
+                    app.diff_mut().scroll_up()
+                }
                 (app::ViewMode::DirectoryTree, true) => app.directory_tree_mut().select_next(),
                 (app::ViewMode::DirectoryTree, false) => app.directory_tree_mut().select_prev(),
                 (app::ViewMode::FileDiff, true) => app.diff_mut().scroll_down(),
@@ -1158,6 +1167,66 @@ mod tests {
             crate::theme::ThemeChoice::Dark
         );
         assert_eq!(app.directory_tree().input(), "T");
+    }
+
+    /// The wheel over the inline File Diff panel scrolls its diff; over the
+    /// tree panes it still moves the selection.
+    #[tokio::test]
+    async fn test_wheel_over_the_inline_panel_scrolls_its_diff() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let area = ratatui::layout::Rect::new(0, 0, 120, 40);
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        for (root, side) in [(left.path(), "left"), (right.path(), "right")] {
+            let text: String = (0..60).map(|i| format!("{side} {i}\n")).collect();
+            std::fs::write(root.join("a.txt"), text).unwrap();
+        }
+        let row = |name: &str| crate::app::FlatRow {
+            relative_path: PathBuf::from(name),
+            name: name.to_string(),
+            left: Some(crate::test_support::file_info(false)),
+            right: Some(crate::test_support::file_info(false)),
+            ..Default::default()
+        };
+        let mut app = App::new(left.path().to_path_buf(), right.path().to_path_buf());
+        app.directory_tree_mut()
+            .set_flat_rows(vec![row("a.txt"), row("b.txt")]);
+        app.apply_filter();
+        app.toggle_inline_file_diff();
+        app.sync_inline_file_diff();
+        app.finish_file_diff_load();
+        crate::view::prepare_frame(&mut app, area);
+        let panel = crate::layout::tree_layout(&crate::view::tree_layout_inputs(&app), area)
+            .inline
+            .expect("the panel fits");
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let wheel = |row: u16| crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollDown,
+            column: 10,
+            row,
+            modifiers: crossterm::event::KeyModifiers::empty(),
+        };
+
+        handle_mouse(wheel(panel.y + 3), &mut app, &mut terminal, tx.clone())
+            .await
+            .unwrap();
+        assert!(app.diff().scroll() > 0, "the panel's diff scrolled");
+        assert_eq!(
+            app.directory_tree().selected_idx(),
+            0,
+            "the selection stays"
+        );
+
+        handle_mouse(wheel(2), &mut app, &mut terminal, tx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            app.directory_tree().selected_idx(),
+            1,
+            "over the tree it moves"
+        );
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@ mod directory_tree;
 mod file_diff;
 pub(crate) mod file_diff_session;
 mod help;
+mod inline_file_diff;
 mod navigation;
 mod palette;
 
@@ -23,6 +24,8 @@ pub(crate) use directory_tree::MarkJump;
 pub use directory_tree::{DirectoryTreeState, FlatRow};
 pub use file_diff::FileDiffState;
 pub use help::{HelpState, HelpTopic};
+use inline_file_diff::InlineFileDiffPanel;
+pub(crate) use inline_file_diff::InlineFileDiffState;
 pub use palette::PaletteState;
 
 use crate::diff::{AlignedNode, FileInfo};
@@ -172,6 +175,7 @@ pub struct App {
     update_check_store: crate::upgrade::UpdateCheckStore,
     install_method: crate::upgrade::InstallMethod,
     help: HelpState,
+    inline_panel: InlineFileDiffPanel,
     should_quit: bool,
     /// The first key of a two-key gesture (`gg`, `zz`, `ma`, `'a`); the next
     /// key either completes it or is handled as itself.
@@ -244,6 +248,7 @@ impl App {
             update_check_store,
             install_method,
             help: HelpState::default(),
+            inline_panel: InlineFileDiffPanel::default(),
             should_quit: false,
             pending_prefix: None,
             keymap,
@@ -775,13 +780,17 @@ impl App {
     }
 
     /// Open File Diff on the selected Directory Tree row, reading both sides
-    /// in the background.
+    /// in the background — unless the inline File Diff panel's session is
+    /// already open on that row as listed now, which File Diff then shows as
+    /// it is, scroll included (ADR-0008).
     pub(crate) fn request_file_diff(&mut self) -> Result<(), String> {
         let row = self.selected_row().cloned().ok_or("no file selected")?;
-        let sources = self.compared_pair().ok_or("no file selected")?.sources();
-        let hint = self.external_diff_hint();
-        let context = self.settings.saved().diff_context;
-        self.file_diff.open(row, sources, hint, context);
+        if self.file_diff.opened_row() != Some(&row) {
+            let sources = self.compared_pair().ok_or("no file selected")?.sources();
+            let hint = self.external_diff_hint();
+            let context = self.settings.saved().diff_context;
+            self.file_diff.open(row, sources, hint, context);
+        }
         self.navigation.open(ViewMode::FileDiff);
         Ok(())
     }
@@ -804,6 +813,15 @@ impl App {
         result: Result<Box<file_diff_session::Loaded>, String>,
     ) {
         use file_diff_session::LoadOutcome;
+        // Captured before `finish` clears it on failure, so the inline panel
+        // can hold the failure against the row it was for and not retry it.
+        let opening_row = self.file_diff.opened_row().cloned();
+        // On the Directory Tree, a load can only be the inline panel's:
+        // `BuiltinDiff` navigates to File Diff before its load lands. The
+        // panel shows what went wrong itself, so no toast repeats it.
+        let inline_row = (self.view_mode() == ViewMode::DirectoryTree)
+            .then(|| self.inline_panel.shown().cloned())
+            .flatten();
         match self.file_diff.finish(generation, result) {
             LoadOutcome::Opened | LoadOutcome::Stale => {}
             LoadOutcome::Reloaded { message, info } => {
@@ -814,14 +832,117 @@ impl App {
                     self.set_status(message, false);
                 }
             }
-            LoadOutcome::ReloadFailed(error) => {
-                self.set_status(format!("Reload failed: {error}"), true);
-            }
+            LoadOutcome::ReloadFailed(error) => match inline_row {
+                Some(row) => self.inline_panel.set_error(row, error),
+                None => self.set_status(format!("Reload failed: {error}"), true),
+            },
             LoadOutcome::OpenFailed(error) => {
                 self.navigation.remove(ViewMode::FileDiff);
-                self.set_status(format!("Cannot open diff: {error}"), true);
+                if let Some(row) = opening_row {
+                    self.inline_panel.set_error(row, error.clone());
+                }
+                if inline_row.is_none() {
+                    self.set_status(format!("Cannot open diff: {error}"), true);
+                }
             }
         }
+    }
+
+    /// What the inline File Diff panel below the Directory Tree panes should
+    /// show for the selected row.
+    pub(crate) fn inline_file_diff_state(&self) -> InlineFileDiffState<'_> {
+        if !self.inline_panel.is_enabled() || self.view_mode() != ViewMode::DirectoryTree {
+            return InlineFileDiffState::Hidden;
+        }
+        let Some(row) = self.inline_wanted_row() else {
+            return InlineFileDiffState::NoFile;
+        };
+        if let Some(message) = self.inline_panel.error_for(row) {
+            return InlineFileDiffState::Unsupported(message);
+        }
+        let opened_here = self
+            .file_diff
+            .opened_row()
+            .is_some_and(|opened| opened.relative_path == row.relative_path);
+        // Not open on this row yet: `sync_inline_file_diff` opens it before
+        // the next frame. Loading, not Hidden, so the panel does not vanish
+        // and the tree jump for a frame, and not a different row's diff.
+        if !opened_here || self.inline_opening() {
+            InlineFileDiffState::Loading
+        } else {
+            InlineFileDiffState::Ready
+        }
+    }
+
+    /// The selected row, when the inline panel is enabled on the Directory
+    /// Tree and that row is a file.
+    fn inline_wanted_row(&self) -> Option<&FlatRow> {
+        if !self.inline_panel.is_enabled() || self.view_mode() != ViewMode::DirectoryTree {
+            return None;
+        }
+        self.selected_row().filter(|row| !row.is_dir())
+    }
+
+    /// Whether the session is opening its row, with nothing of it read yet.
+    /// A reload keeps showing what was read before, so it is not opening.
+    fn inline_opening(&self) -> bool {
+        self.file_diff.loading().in_progress() && !self.file_diff.is_reloading()
+    }
+
+    /// Keep the inline File Diff panel's session matching the selected
+    /// Directory Tree row: open a newly selected file in the background, read
+    /// it again once a scan lists it with other sizes or times, and close the
+    /// session for a directory row, no selection, or a hidden panel. Runs
+    /// once per main-loop iteration, before the frame; frame preparation
+    /// itself starts no loads (ADR-0008).
+    pub(crate) fn sync_inline_file_diff(&mut self) {
+        if self.view_mode() != ViewMode::DirectoryTree {
+            // Another Screen owns the session: full-screen File Diff, which
+            // shares it, or one opened over the tree that leaves it be.
+            return;
+        }
+        let Some(row) = self.inline_wanted_row().cloned() else {
+            self.close_inline_session();
+            return;
+        };
+        if self.inline_panel.error_for(&row).is_some() {
+            // A failed read stays reported instead of being retried every
+            // frame, which busy-loops a load that would only fail again; and
+            // a read still running for another row must not land on this one.
+            self.close_inline_session();
+            return;
+        }
+        let opened_here = self
+            .file_diff
+            .opened_row()
+            .is_some_and(|opened| opened.relative_path == row.relative_path);
+        if opened_here && self.inline_panel.shown() == Some(&row) {
+            return;
+        }
+        // On the Directory Tree the Compared pair is the selected row.
+        let Some(sources) = self.compared_pair().map(|pair| pair.sources()) else {
+            return;
+        };
+        let hint = self.external_diff_hint();
+        if opened_here && !self.inline_opening() {
+            // The same file, listed anew by a scan: read it again in the
+            // background, showing what was read until it lands.
+            self.file_diff.reload(sources, hint, None);
+        } else {
+            let context = self.settings.saved().diff_context;
+            self.file_diff.open(row.clone(), sources, hint, context);
+        }
+        self.inline_panel.set_shown(Some(row));
+    }
+
+    /// Close the shared `FileDiffSession` the inline panel holds, cancelling
+    /// any load in flight. A failure the panel holds stays, so it is not
+    /// retried on coming back to its row.
+    fn close_inline_session(&mut self) {
+        if self.file_diff.opened_row().is_some() {
+            self.file_diff.close();
+        }
+        self.inline_panel.set_shown(None);
     }
 
     /// Close File Diff and, when it is shown, go back one Screen: to the
@@ -1090,6 +1211,40 @@ impl App {
         &mut self.palette
     }
 
+    /// Whether the inline File Diff panel is shown below the Directory Tree
+    /// panes.
+    pub(crate) fn inline_file_diff_enabled(&self) -> bool {
+        self.inline_panel.is_enabled()
+    }
+
+    /// Flip the inline File Diff panel on or off, and report the new state.
+    /// Hiding it closes its session at once.
+    pub(crate) fn toggle_inline_file_diff(&mut self) -> bool {
+        let enabled = self.inline_panel.toggle_enabled();
+        if !enabled && self.view_mode() == ViewMode::DirectoryTree {
+            self.close_inline_session();
+        }
+        enabled
+    }
+
+    /// Grow (`wider: true`) or shrink the inline File Diff panel by one step,
+    /// clamped to its bounds, and report the resulting percentage. Resizing
+    /// never touches the shared `FileDiffSession`, so staged edits are
+    /// unaffected either way.
+    pub(crate) fn resize_inline_file_diff(&mut self, grow: bool) -> u8 {
+        let current = self.settings.saved().inline_diff_height_percent;
+        let step = crate::settings::INLINE_DIFF_HEIGHT_STEP;
+        let wanted = if grow {
+            current.saturating_add(step)
+        } else {
+            current.saturating_sub(step)
+        };
+        self.change_setting(crate::settings::SettingChange::InlineDiffHeightPercent(
+            wanted,
+        ));
+        self.settings.saved().inline_diff_height_percent
+    }
+
     /// Convenience for the many `if app.palette().visible()` guards.
     pub(crate) fn palette_visible(&self) -> bool {
         self.palette.visible()
@@ -1209,6 +1364,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::compared_pair::ComparedPair;
     use crate::diff::{DiffState, FileInfo};
     use crate::test_support::{
         dir_node, equal_row, file_info, flat_row, flat_row_with_sides, listed_paths, nested_tree,
@@ -1326,6 +1482,422 @@ mod tests {
         app.set_status("Copied 'file.txt'", false);
         let (_, is_error) = app.status_toast().unwrap();
         assert!(!is_error);
+    }
+
+    /// Inline File Diff panel: the background load
+    /// follows the selected Directory Tree row, through the same
+    /// `FileDiffSession` full-screen File Diff uses (ADR-0008).
+    fn inline_app(left: &std::path::Path, right: &std::path::Path) -> App {
+        App::new(left.to_path_buf(), right.to_path_buf())
+    }
+
+    fn file_row(name: &str) -> FlatRow {
+        FlatRow {
+            relative_path: PathBuf::from(name),
+            name: name.to_string(),
+            left: Some(file_info(false)),
+            right: Some(file_info(false)),
+            ..Default::default()
+        }
+    }
+
+    fn dir_row(name: &str) -> FlatRow {
+        FlatRow {
+            relative_path: PathBuf::from(name),
+            name: name.to_string(),
+            left: Some(file_info(true)),
+            right: Some(file_info(true)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn inline_state_is_hidden_until_enabled_and_stays_up_for_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "left\n").unwrap();
+        let mut app = inline_app(dir.path(), dir.path());
+        app.directory_tree_mut()
+            .set_flat_rows(vec![file_row("a.txt"), dir_row("sub")]);
+        app.apply_filter();
+
+        app.sync_inline_file_diff();
+        assert_eq!(app.inline_file_diff_state(), InlineFileDiffState::Hidden);
+
+        app.toggle_inline_file_diff();
+        app.sync_inline_file_diff();
+        assert_eq!(app.inline_file_diff_state(), InlineFileDiffState::Loading);
+
+        app.directory_tree_mut().set_selected_idx(1);
+        app.sync_inline_file_diff();
+        assert_eq!(
+            app.inline_file_diff_state(),
+            InlineFileDiffState::NoFile,
+            "a directory row keeps the panel up, with nothing to diff"
+        );
+        assert!(
+            app.file_diff.opened_row().is_none(),
+            "a directory row closes the session"
+        );
+    }
+
+    /// Selecting a file row loads it in the background; the panel shows it
+    /// once the load lands, through the exact mechanism File Diff always
+    /// uses (Issue #391 / ADR-0007).
+    #[test]
+    fn inline_state_loads_the_selected_row_and_becomes_ready() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::write(left.path().join("a.txt"), "left\n").unwrap();
+        std::fs::write(right.path().join("a.txt"), "right\n").unwrap();
+        let mut app = inline_app(left.path(), right.path());
+        app.directory_tree_mut()
+            .set_flat_rows(vec![file_row("a.txt")]);
+        app.apply_filter();
+        app.toggle_inline_file_diff();
+
+        app.sync_inline_file_diff();
+        assert_eq!(app.inline_file_diff_state(), InlineFileDiffState::Loading);
+        app.finish_file_diff_load();
+        assert_eq!(app.inline_file_diff_state(), InlineFileDiffState::Ready);
+
+        // Already current: no new load is queued on a repeat sync.
+        app.sync_inline_file_diff();
+        assert!(app.take_file_diff_job().is_none());
+    }
+
+    /// Holding `j` moves the selection faster than the background load
+    /// returns: each row it passes through replaces the pending load rather
+    /// than queuing one alongside it, and a result that arrives for a row
+    /// the selection has since left is discarded instead of landing
+    /// (Issue #432).
+    #[test]
+    fn inline_sync_cancels_a_stale_load_instead_of_queuing_one_per_row() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::write(left.path().join("a.txt"), "a-left\n").unwrap();
+        std::fs::write(right.path().join("a.txt"), "a-right\n").unwrap();
+        std::fs::write(left.path().join("b.txt"), "b-left\n").unwrap();
+        std::fs::write(right.path().join("b.txt"), "b-right\n").unwrap();
+        let mut app = inline_app(left.path(), right.path());
+        app.directory_tree_mut()
+            .set_flat_rows(vec![file_row("a.txt"), file_row("b.txt")]);
+        app.apply_filter();
+        app.toggle_inline_file_diff();
+
+        app.sync_inline_file_diff();
+        let stale_job = app.take_file_diff_job().expect("a.txt queued a load");
+        let stale_generation = stale_job.generation;
+
+        // The selection moves on before that load lands.
+        app.directory_tree_mut().set_selected_idx(1);
+        app.sync_inline_file_diff();
+        assert!(
+            app.take_file_diff_job().is_some(),
+            "exactly one load is queued, for the row now selected"
+        );
+        assert!(
+            app.take_file_diff_job().is_none(),
+            "nothing is left queued behind it"
+        );
+
+        // a.txt's load finishes late; it must not overwrite b.txt's.
+        let result = stale_job.load();
+        app.apply_file_diff_result(stale_generation, result);
+        assert_eq!(
+            app.inline_file_diff_state(),
+            InlineFileDiffState::Loading,
+            "the stale a.txt result was discarded; b.txt's load is still in flight"
+        );
+    }
+
+    /// A file the built-in diff cannot show reports why, against the row it
+    /// was for — not just a global toast.
+    #[test]
+    fn inline_state_reports_an_unsupported_file() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::write(left.path().join("bin.dat"), [0u8, 159, 146, 150]).unwrap();
+        std::fs::write(right.path().join("bin.dat"), [0u8, 159, 146, 150]).unwrap();
+        let mut app = inline_app(left.path(), right.path());
+        app.directory_tree_mut()
+            .set_flat_rows(vec![file_row("bin.dat")]);
+        app.apply_filter();
+        app.toggle_inline_file_diff();
+
+        app.sync_inline_file_diff();
+        app.finish_file_diff_load();
+        let InlineFileDiffState::Unsupported(message) = app.inline_file_diff_state() else {
+            panic!("expected an unsupported-file message");
+        };
+        assert!(message.contains("binary"), "{message}");
+    }
+
+    /// **Fix for PR #433 review, item 1.** `compared_pair()` prefers
+    /// `file_diff.opened_row()` over the selected row, so once the inline
+    /// panel has opened a file, a tree Command must not keep targeting it
+    /// after the selection moves on — `sync_inline_file_diff` closes the
+    /// session for a directory row (or no selection) instead of leaving it
+    /// open on the old row.
+    #[test]
+    fn inline_panel_closes_the_session_so_tree_commands_target_the_selected_row() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::write(left.path().join("c.txt"), "left\n").unwrap();
+        std::fs::write(right.path().join("c.txt"), "right\n").unwrap();
+        let mut app = inline_app(left.path(), right.path());
+        app.directory_tree_mut()
+            .set_flat_rows(vec![file_row("c.txt"), dir_row("sub")]);
+        app.apply_filter();
+        app.toggle_inline_file_diff();
+
+        app.sync_inline_file_diff();
+        app.finish_file_diff_load();
+        assert_eq!(app.inline_file_diff_state(), InlineFileDiffState::Ready);
+
+        // Move to the directory row; the session must close instead of
+        // staying open on "c.txt".
+        app.directory_tree_mut().set_selected_idx(1);
+        app.sync_inline_file_diff();
+        assert_eq!(
+            app.selected_relative_path(),
+            Some(PathBuf::from("sub")),
+            "the selection is on the directory row"
+        );
+
+        let pair = app
+            .compared_pair()
+            .expect("the directory row still answers for Commands");
+        let ComparedPair::Row { row, .. } = pair else {
+            panic!("expected a Row pair");
+        };
+        assert_eq!(
+            row.relative_path,
+            PathBuf::from("sub"),
+            "a tree Command must target the selected row, not a stale opened file"
+        );
+    }
+
+    /// **Fix for PR #433 review, item 2.** `FileDiffSession::finish` clears
+    /// `opened_row` when an open fails, so without a remembered error,
+    /// `sync_inline_file_diff` (one per main-loop iteration) would queue
+    /// another load for the same unsupported file every time — a busy loop
+    /// that never settles on the message. The remembered error now keeps
+    /// `sync_inline_file_diff` from retrying it.
+    #[test]
+    fn inline_panel_remembers_a_failed_open_instead_of_retrying_it_every_sync() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::write(left.path().join("bin.dat"), [0u8, 159, 146, 150]).unwrap();
+        std::fs::write(right.path().join("bin.dat"), [0u8, 159, 146, 150]).unwrap();
+        let mut app = inline_app(left.path(), right.path());
+        app.directory_tree_mut()
+            .set_flat_rows(vec![file_row("bin.dat")]);
+        app.apply_filter();
+        app.toggle_inline_file_diff();
+
+        app.sync_inline_file_diff();
+        app.finish_file_diff_load();
+        assert!(
+            matches!(
+                app.inline_file_diff_state(),
+                InlineFileDiffState::Unsupported(_)
+            ),
+            "the failed open is reported once"
+        );
+
+        // The next main-loop iteration's sync, with the selection unchanged.
+        app.sync_inline_file_diff();
+        assert!(
+            app.take_file_diff_job().is_none(),
+            "the remembered error stops a retry for the same row"
+        );
+        assert!(
+            matches!(
+                app.inline_file_diff_state(),
+                InlineFileDiffState::Unsupported(_)
+            ),
+            "the panel keeps showing the unsupported message instead of flipping back to Loading"
+        );
+    }
+
+    /// Two roots holding each `(name, left, right)` file, listed as one row
+    /// each, with the inline panel shown.
+    fn inline_fixture(
+        files: &[(&str, &[u8], &[u8])],
+    ) -> (tempfile::TempDir, tempfile::TempDir, App) {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        for (name, l, r) in files {
+            std::fs::write(left.path().join(name), l).unwrap();
+            std::fs::write(right.path().join(name), r).unwrap();
+        }
+        let mut app = inline_app(left.path(), right.path());
+        app.directory_tree_mut()
+            .set_flat_rows(files.iter().map(|(name, _, _)| file_row(name)).collect());
+        app.apply_filter();
+        app.toggle_inline_file_diff();
+        (left, right, app)
+    }
+
+    /// The relative path of the row tree Commands would act on.
+    fn compared_row(app: &App) -> PathBuf {
+        let Some(ComparedPair::Row { row, .. }) = app.compared_pair() else {
+            panic!("expected a Row pair");
+        };
+        row.relative_path.clone()
+    }
+
+    /// PR #435 review, probe A: hiding the panel and moving on must not
+    /// leave tree Commands acting on the file the panel last showed.
+    #[test]
+    fn hiding_the_inline_panel_leaves_tree_commands_on_the_selected_row() {
+        let (_l, _r, mut app) =
+            inline_fixture(&[("c.txt", b"l\n", b"r\n"), ("d.txt", b"l\n", b"r\n")]);
+        app.sync_inline_file_diff();
+        app.finish_file_diff_load();
+
+        app.toggle_inline_file_diff();
+        assert!(
+            app.file_diff.opened_row().is_none(),
+            "hiding the panel closes its session"
+        );
+        app.directory_tree_mut().set_selected_idx(1);
+        app.sync_inline_file_diff();
+        assert_eq!(compared_row(&app), PathBuf::from("d.txt"));
+    }
+
+    /// On the Directory Tree, tree Commands act on the selected row even
+    /// before the panel's session catches up with it: a right-click selects
+    /// a row and builds the Command Palette for it in one go.
+    #[test]
+    fn tree_commands_follow_the_selection_before_the_panel_catches_up() {
+        let (_l, _r, mut app) =
+            inline_fixture(&[("c.txt", b"l\n", b"r\n"), ("d.txt", b"l\n", b"r\n")]);
+        app.sync_inline_file_diff();
+        app.finish_file_diff_load();
+
+        app.directory_tree_mut().select_row_at(1);
+        assert_eq!(compared_row(&app), PathBuf::from("d.txt"));
+    }
+
+    /// PR #435 review, probe B: coming back to a row whose open failed,
+    /// before another row's load lands, must neither act on that other row
+    /// nor let its load land.
+    #[test]
+    fn returning_to_a_failed_row_drops_the_load_queued_for_another() {
+        let (_l, _r, mut app) =
+            inline_fixture(&[("bin.dat", &[0, 159], &[0, 158]), ("a.txt", b"l\n", b"r\n")]);
+        app.sync_inline_file_diff();
+        app.finish_file_diff_load(); // bin.dat fails; the panel holds the error
+        app.directory_tree_mut().set_selected_idx(1);
+        app.sync_inline_file_diff(); // a.txt's load is queued, not landed
+        let job = app.take_file_diff_job().expect("a.txt's load");
+        app.directory_tree_mut().set_selected_idx(0);
+        app.sync_inline_file_diff(); // back on bin.dat first
+
+        assert_eq!(compared_row(&app), PathBuf::from("bin.dat"));
+        assert!(
+            app.diff_loading().elapsed_seconds().is_none(),
+            "a.txt's load is cancelled"
+        );
+        let generation = job.generation;
+        app.apply_file_diff_result(generation, job.load());
+        assert!(
+            matches!(
+                app.inline_file_diff_state(),
+                InlineFileDiffState::Unsupported(_)
+            ),
+            "a.txt's late result does not land on bin.dat"
+        );
+        assert!(app.take_file_diff_job().is_none(), "bin.dat is not retried");
+    }
+
+    /// The panel shows why a file cannot be diffed, so the toast File Diff
+    /// raises for the same failure stays away.
+    #[test]
+    fn an_inline_open_failure_raises_no_toast() {
+        let (_l, _r, mut app) = inline_fixture(&[("bin.dat", &[0, 159], &[0, 158])]);
+        app.sync_inline_file_diff();
+        app.finish_file_diff_load();
+        assert!(matches!(
+            app.inline_file_diff_state(),
+            InlineFileDiffState::Unsupported(_)
+        ));
+        assert_eq!(app.status_toast(), None);
+    }
+
+    /// A scan that lists the shown file with other sizes or times reads it
+    /// again, showing the old diff until the new one lands — whatever else
+    /// may have updated the session's own copy of the row.
+    #[test]
+    fn a_rescan_that_relists_the_shown_file_reads_it_again() {
+        let (_l, right, mut app) = inline_fixture(&[("a.txt", b"same\nold\n", b"same\nleft\n")]);
+        app.sync_inline_file_diff();
+        app.finish_file_diff_load();
+
+        app.sync_inline_file_diff();
+        assert!(app.take_file_diff_job().is_none(), "nothing changed yet");
+
+        std::fs::write(right.path().join("a.txt"), "same\nnewer\n").unwrap();
+        let mut relisted = file_row("a.txt");
+        relisted.right.as_mut().unwrap().size = 11;
+        app.directory_tree_mut().set_flat_rows(vec![relisted]);
+        app.apply_filter();
+        app.sync_inline_file_diff();
+        assert_eq!(
+            app.inline_file_diff_state(),
+            InlineFileDiffState::Ready,
+            "the old diff stays up while the file is read again"
+        );
+        app.finish_file_diff_load();
+        assert_eq!(app.diff().buffer(Side::Right).lines[1], "newer");
+        assert_eq!(app.status_toast(), None, "a silent refresh");
+    }
+
+    /// Opening full-screen File Diff on the row the panel shows reuses its
+    /// session instead of reading the pair again (ADR-0008); a row listed
+    /// differently since is read again.
+    #[test]
+    fn opening_file_diff_on_the_shown_row_reuses_the_inline_session() {
+        let (_l, _r, mut app) = inline_fixture(&[("a.txt", b"l\n", b"r\n")]);
+        app.sync_inline_file_diff();
+        app.finish_file_diff_load();
+
+        app.request_file_diff().unwrap();
+        assert_eq!(app.view_mode(), ViewMode::FileDiff);
+        assert!(app.take_file_diff_job().is_none(), "no second read");
+        assert!(app.diff().has_changes());
+
+        app.leave_file_diff();
+        app.sync_inline_file_diff();
+        app.finish_file_diff_load();
+        let mut relisted = file_row("a.txt");
+        relisted.left.as_mut().unwrap().size = 2;
+        app.directory_tree_mut().set_flat_rows(vec![relisted]);
+        app.apply_filter();
+        app.request_file_diff().unwrap();
+        assert!(
+            app.take_file_diff_job().is_some(),
+            "a row listed differently is read again"
+        );
+    }
+
+    /// While File Diff is open, its Commands act on the row it was opened
+    /// on, even when the tree's cursor moved beneath it.
+    #[test]
+    fn file_diff_keeps_acting_on_its_opened_row() {
+        let (_l, _r, mut app) =
+            inline_fixture(&[("a.txt", b"l\n", b"r\n"), ("b.txt", b"l\n", b"r\n")]);
+        app.toggle_inline_file_diff();
+        app.request_file_diff().unwrap();
+        app.directory_tree_mut().set_selected_idx(1);
+        assert_eq!(compared_row(&app), PathBuf::from("a.txt"));
+        app.open_help();
+        assert_eq!(
+            compared_row(&app),
+            PathBuf::from("a.txt"),
+            "Help over File Diff leaves it open beneath"
+        );
     }
 
     /// Each frame hands Help its topic's size, so the bound follows the
