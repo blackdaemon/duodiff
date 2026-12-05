@@ -489,13 +489,18 @@ mod tests {
         assert!(msg.contains("permission denied"));
     }
 
+    /// Only `q` ends the session from the Directory Tree; an Esc before it
+    /// changes nothing. (The harness runs until the app quits, so a test that
+    /// waits for Esc alone to quit would hang rather than fail.)
     #[tokio::test]
-    async fn test_esc_quits_directory_tree() {
+    async fn test_esc_does_not_quit_directory_tree() {
         let mut app = App::new(PathBuf::from("left"), PathBuf::from("right"));
         AppHarness::new(&mut app)
             .key_code(crossterm::event::KeyCode::Esc)
+            .key('q')
             .run()
             .await;
+        assert!(app.should_quit());
     }
 
     #[tokio::test]

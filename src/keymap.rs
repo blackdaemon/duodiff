@@ -16,7 +16,7 @@ mod overrides;
 
 #[cfg(test)]
 pub(crate) use gestures::shown_keys as gesture_keys;
-pub use gestures::Gesture;
+pub use gestures::{complete, Gesture, Prefix};
 
 /// One keyboard chord bound to a [`Command`].
 ///
@@ -325,9 +325,11 @@ fn directory_tree_bindings() -> Vec<Binding> {
             command: Command::Help,
             chords: vec![Chord::key(KeyCode::Char('?'))],
         },
+        // Only `q` quits: Esc backs out of a screen, a dialog, or a filter,
+        // and pressing it once too often must not end the session.
         Binding {
             command: Command::Quit,
-            chords: vec![Chord::key(KeyCode::Char('q')), Chord::alias(KeyCode::Esc)],
+            chords: vec![Chord::key(KeyCode::Char('q'))],
         },
     ]
 }
@@ -678,10 +680,11 @@ mod tests {
             Some(Command::Back)
         );
 
+        // Esc no longer quits from the Directory Tree; only `q` does.
         let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
         assert_eq!(
             keymap.command_for_key(ViewMode::DirectoryTree, &escape),
-            Some(Command::Quit)
+            None
         );
         assert_eq!(
             keymap.command_for_key(ViewMode::FileDiff, &escape),
