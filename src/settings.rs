@@ -209,6 +209,10 @@ pub struct AppSettings {
     /// Whether `.gitignore` files participate in a session's effective matcher.
     /// `.duodiffignore`, global exclusions, and CLI exclusions remain active.
     pub respect_gitignore: bool,
+    /// Watch what the session compares and follow changes made outside
+    /// duodiff: rescan the directory that changed, reload File Diff.
+    /// Default `true`.
+    pub watch: bool,
     /// `[keys]`: Command config name → key or list of keys (Issue #339). Kept
     /// as raw TOML so an entry of the wrong shape is reported by
     /// [`crate::keymap::Keymap::with_overrides`] instead of failing the whole
@@ -238,6 +242,7 @@ impl Default for AppSettings {
                 "desktop.ini".to_string(),
             ],
             respect_gitignore: true,
+            watch: true,
             keys: toml::Table::new(),
         }
     }
@@ -448,6 +453,7 @@ pub enum SettingChange {
     GlobalExclusions(Vec<String>),
     /// Clamped to [`INLINE_DIFF_HEIGHT_MIN`]–[`INLINE_DIFF_HEIGHT_MAX`].
     InlineDiffHeightPercent(u8),
+    Watch(bool),
 }
 
 impl SettingChange {
@@ -566,6 +572,11 @@ impl SettingsState {
         self.mouse = on;
     }
 
+    /// Whether the session watches what it compares for changes on disk.
+    pub fn watch(&self) -> bool {
+        self.saved.watch
+    }
+
     /// Whether scans read `.gitignore` files.
     pub fn respect_gitignore(&self) -> bool {
         self.respect_gitignore
@@ -645,6 +656,15 @@ impl SettingsState {
                 self.saved.inline_diff_height_percent =
                     percent.clamp(INLINE_DIFF_HEIGHT_MIN, INLINE_DIFF_HEIGHT_MAX);
                 SettingEffect::None
+            }
+            // What changed while nobody watched is caught up by one scan.
+            SettingChange::Watch(on) => {
+                self.saved.watch = on;
+                if on {
+                    SettingEffect::Rescan
+                } else {
+                    SettingEffect::None
+                }
             }
         };
         Applied {
@@ -823,6 +843,15 @@ mod tests {
         );
     }
 
+    /// A config file from before watching existed watches.
+    #[test]
+    fn watch_defaults_to_true_when_absent() {
+        let parsed: AppSettings = toml::from_str("mouse = true").unwrap();
+        assert!(parsed.watch);
+        let parsed: AppSettings = toml::from_str("watch = false").unwrap();
+        assert!(!parsed.watch);
+    }
+
     #[test]
     fn diff_tool_setting_round_trip() {
         for setting in [
@@ -896,6 +925,7 @@ mod tests {
             scan_mode: ScanMode::Fast,
             global_exclusions: AppSettings::default().global_exclusions,
             respect_gitignore: true,
+            watch: true,
             keys: toml::Table::new(),
         };
         let serialized = toml::to_string(&settings).unwrap();
@@ -930,6 +960,7 @@ mod tests {
             scan_mode: ScanMode::Fast,
             global_exclusions: AppSettings::default().global_exclusions,
             respect_gitignore: true,
+            watch: true,
             keys: toml::Table::new(),
         };
         let serialized = toml::to_string(&settings).unwrap();
@@ -956,6 +987,7 @@ mod tests {
             scan_mode: ScanMode::Fast,
             global_exclusions: AppSettings::default().global_exclusions,
             respect_gitignore: true,
+            watch: true,
             keys: toml::Table::new(),
         };
         let serialized = toml::to_string(&settings).unwrap();
@@ -1006,6 +1038,7 @@ mod tests {
             scan_mode: ScanMode::Precise,
             global_exclusions: AppSettings::default().global_exclusions,
             respect_gitignore: true,
+            watch: true,
             keys: toml::Table::new(),
         };
         let serialized = toml::to_string(&settings).unwrap();
