@@ -8,12 +8,17 @@
 /// `entries` comes from the scan snapshot, so nothing hidden by an exclusion and
 /// nothing created since the scan is copied. Existing destination entries that
 /// the scan did not list are left in place — that is what makes it a merge.
+///
+/// `on_progress` hears what has been copied so far after each chunk of a
+/// file and after each entry, so a large copy can show how far it got.
 pub(crate) fn copy_scanned_subtree(
     src_root: &std::path::Path,
     dst_root_dir: &std::path::Path,
     dst_root: &std::path::Path,
     entries: &[(std::path::PathBuf, bool)],
+    on_progress: &mut dyn FnMut(Copied),
 ) -> std::io::Result<()> {
+    let mut copier = Copier::new(on_progress);
     if !path_is_under(dst_root_dir, dst_root) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -44,12 +49,75 @@ pub(crate) fn copy_scanned_subtree(
             // Replace only this validated leaf; never follow or delete through it.
             remove_destination_symlink(&dst)?;
             recreate_symlink(&src, &dst)?;
+            copier.finished_link(meta.len());
         } else {
             remove_destination_symlink(&dst)?;
-            std::fs::copy(&src, &dst)?;
+            copier.copy_file(&src, &dst)?;
         }
     }
     Ok(())
+}
+
+/// How much of a copy is done, or how much there is to do: the files (and
+/// symlinks) it writes, and their bytes. Directories are not counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Copied {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// Copies files in chunks, adding each chunk to the running total it
+/// reports, so a single large file does not look stuck.
+struct Copier<'a> {
+    done: Copied,
+    on_progress: &'a mut dyn FnMut(Copied),
+    buffer: Vec<u8>,
+}
+
+impl<'a> Copier<'a> {
+    const CHUNK: usize = 1 << 20;
+
+    fn new(on_progress: &'a mut dyn FnMut(Copied)) -> Self {
+        Self {
+            done: Copied::default(),
+            on_progress,
+            buffer: Vec::new(),
+        }
+    }
+
+    /// Copy the contents and permissions of `src` over `dst`, as
+    /// [`std::fs::copy`] does.
+    fn copy_file(&mut self, src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+        use std::io::{Read, Write};
+        let mut from = std::fs::File::open(src)?;
+        let permissions = from.metadata()?.permissions();
+        let mut to = std::fs::File::create(dst)?;
+        if self.buffer.is_empty() {
+            self.buffer = vec![0; Self::CHUNK];
+        }
+        loop {
+            let read = match from.read(&mut self.buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            to.write_all(&self.buffer[..read])?;
+            self.done.bytes += read as u64;
+            (self.on_progress)(self.done);
+        }
+        to.set_permissions(permissions)?;
+        self.done.files += 1;
+        (self.on_progress)(self.done);
+        Ok(())
+    }
+
+    /// Count a recreated symlink, whose size the scan listed as its own.
+    fn finished_link(&mut self, size: u64) {
+        self.done.files += 1;
+        self.done.bytes += size;
+        (self.on_progress)(self.done);
+    }
 }
 
 /// Absolute, cwd-resolved, lexically normalized form of `path`.
@@ -143,7 +211,9 @@ pub(crate) fn copy_entry_checked(
     src: &std::path::Path,
     dst: &std::path::Path,
     dst_root: &std::path::Path,
+    on_progress: &mut dyn FnMut(Copied),
 ) -> std::io::Result<()> {
+    let mut copier = Copier::new(on_progress);
     if !path_is_under(dst, dst_root) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -158,7 +228,9 @@ pub(crate) fn copy_entry_checked(
             std::fs::create_dir_all(parent)?;
         }
         remove_destination_symlink(dst)?;
-        recreate_symlink(src, dst)
+        recreate_symlink(src, dst)?;
+        copier.finished_link(meta.len());
+        Ok(())
     } else if file_type.is_dir() {
         // The scan listed this entry as something else, so there is no
         // listing to copy from; walking the directory instead would copy
@@ -171,7 +243,7 @@ pub(crate) fn copy_entry_checked(
             std::fs::create_dir_all(parent)?;
         }
         remove_destination_symlink(dst)?;
-        std::fs::copy(src, dst).map(|_| ())
+        copier.copy_file(src, dst)
     } else {
         Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -238,6 +310,7 @@ mod tests {
             &right.path().join("project"),
             right.path(),
             &[(PathBuf::from("visible.txt"), false)],
+            &mut |_| {},
         )
         .unwrap();
 
@@ -267,7 +340,7 @@ mod tests {
         std::fs::write(&outside_file, "must survive").unwrap();
         symlink(&outside_file, &destination).unwrap();
 
-        copy_entry_checked(&source, &destination, destination_dir.path()).unwrap();
+        copy_entry_checked(&source, &destination, destination_dir.path(), &mut |_| {}).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(&destination).unwrap(),
@@ -304,6 +377,7 @@ mod tests {
             &destination,
             destination_dir.path(),
             &[(PathBuf::from("visible.txt"), false)],
+            &mut |_| {},
         )
         .unwrap();
 
@@ -341,6 +415,7 @@ mod tests {
                 (PathBuf::from("nested"), true),
                 (PathBuf::from("nested/visible.txt"), false),
             ],
+            &mut |_| {},
         )
         .unwrap();
 
@@ -384,6 +459,7 @@ mod tests {
             &left.path().join("link_out"),
             &right.path().join("link_out"),
             right.path(),
+            &mut |_| {},
         )
         .unwrap();
         assert!(right
@@ -413,14 +489,87 @@ mod tests {
         std::fs::create_dir_all(source.join(".git")).unwrap();
         std::fs::write(source.join(".git/config"), "secret").unwrap();
 
-        let error = copy_entry_checked(&source, &right.path().join("was_a_file"), right.path())
-            .unwrap_err();
+        let error = copy_entry_checked(
+            &source,
+            &right.path().join("was_a_file"),
+            right.path(),
+            &mut |_| {},
+        )
+        .unwrap_err();
 
         assert_eq!(
             error.to_string(),
             "it changed on disk after the last scan; rescan and copy again"
         );
         assert!(!right.path().join("was_a_file").exists());
+    }
+
+    /// A copy reports its running total as it writes, a large file chunk by
+    /// chunk, and ends at what it wrote.
+    #[test]
+    fn a_copy_reports_its_progress_up_to_the_total() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let source = left.path().join("log");
+        std::fs::create_dir_all(source.join("sub")).unwrap();
+        let big = vec![7u8; Copier::CHUNK * 2 + 10];
+        std::fs::write(source.join("sub/big.log"), &big).unwrap();
+        std::fs::write(source.join("small.log"), "abc").unwrap();
+        let mut reports = Vec::new();
+
+        copy_scanned_subtree(
+            &source,
+            &right.path().join("log"),
+            right.path(),
+            &[
+                (PathBuf::from("small.log"), false),
+                (PathBuf::from("sub"), true),
+                (PathBuf::from("sub/big.log"), false),
+            ],
+            &mut |done| reports.push(done),
+        )
+        .unwrap();
+
+        let total = Copied {
+            files: 2,
+            bytes: big.len() as u64 + 3,
+        };
+        assert_eq!(reports.last(), Some(&total));
+        assert!(
+            reports.iter().filter(|done| done.files == 1).count() >= 3,
+            "the big file reports each chunk: {reports:?}"
+        );
+        assert!(reports.windows(2).all(|w| w[0].bytes <= w[1].bytes));
+        assert_eq!(
+            std::fs::read(right.path().join("log/sub/big.log")).unwrap(),
+            big
+        );
+    }
+
+    /// Like `fs::copy`, a copy keeps the source's permissions.
+    #[cfg(unix)]
+    #[test]
+    fn a_copied_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let source = left.path().join("run.sh");
+        std::fs::write(&source, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o751)).unwrap();
+
+        copy_entry_checked(
+            &source,
+            &right.path().join("run.sh"),
+            right.path(),
+            &mut |_| {},
+        )
+        .unwrap();
+
+        let mode = std::fs::metadata(right.path().join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o751);
     }
 
     /// A copy whose destination leaves the target root is refused.
@@ -431,8 +580,13 @@ mod tests {
         let source = left.path().join("a.txt");
         std::fs::write(&source, "a").unwrap();
 
-        let error =
-            copy_entry_checked(&source, &right.path().join("../a.txt"), right.path()).unwrap_err();
+        let error = copy_entry_checked(
+            &source,
+            &right.path().join("../a.txt"),
+            right.path(),
+            &mut |_| {},
+        )
+        .unwrap_err();
 
         assert!(error.to_string().contains("escapes"), "{error}");
     }
