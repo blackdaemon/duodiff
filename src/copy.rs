@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 /// How often a running copy reports its progress at most.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
+/// How long a copy runs before its progress popup appears, so a quick copy
+/// does not flash one.
+const POPUP_DELAY: Duration = Duration::from_millis(300);
+
 /// A copy the user confirmed, with everything it needs to run on its own.
 #[derive(Clone, Debug)]
 pub(crate) struct CopyJob {
@@ -67,10 +71,12 @@ impl CopyState {
         self.running = None;
     }
 
-    /// The running copy's name, what it has done, what it will do, and the
+    /// For the progress popup, once the running copy has taken longer than
+    /// [`POPUP_DELAY`]: its name, what it has done, what it will do, and the
     /// seconds since it started.
-    pub(crate) fn status(&self) -> Option<(&str, Copied, Copied, u64)> {
-        self.running.as_ref().map(|running| {
+    pub(crate) fn popup(&self) -> Option<(&str, Copied, Copied, u64)> {
+        let running = self.running.as_ref()?;
+        (running.started.elapsed() >= POPUP_DELAY).then(|| {
             (
                 running.name.as_str(),
                 running.done,
@@ -78,6 +84,14 @@ impl CopyState {
                 running.started.elapsed().as_secs(),
             )
         })
+    }
+
+    /// Pretend the running copy started `ago`, for tests of the popup.
+    #[cfg(test)]
+    pub(crate) fn started_ago(&mut self, ago: Duration) {
+        if let Some(running) = &mut self.running {
+            running.started = Instant::now() - ago;
+        }
     }
 }
 

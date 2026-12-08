@@ -58,8 +58,9 @@ staged change block from the File Diff view. Every copy asks for confirmation
 and re-scans afterwards. A directory copy follows the scan's own entry list, so
 excluded paths and files created after the scan stay out of it.
 
-A copy runs in the background with a progress popup: a bar filled by bytes,
-files and bytes copied out of what the scan listed, and the time it has taken.
+A copy runs in the background. One that takes longer than 300 ms shows a
+progress popup: a bar filled by bytes, files and bytes copied out of what the
+scan listed, and the time it has taken.
 The tree stays browsable meanwhile. Another copy, swapping the panes, a rescan,
 and saving wait until it finishes. Quitting stops the copy part way.
 
