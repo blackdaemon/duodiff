@@ -3067,6 +3067,90 @@ mod tests {
         assert_eq!(app.watch_targets(), vec![]);
     }
 
+    /// `--no-gitignore` lasts the whole session: the rescan after copying a
+    /// folder still shows the files a root `.gitignore` would hide.
+    #[test]
+    fn a_rescan_after_a_copy_keeps_no_gitignore() {
+        use std::fs::{create_dir_all, write};
+        use tempfile::tempdir;
+
+        let left = tempdir().unwrap();
+        let right = tempdir().unwrap();
+        for root in [left.path(), right.path()] {
+            write(root.join(".gitignore"), "*.log\n").unwrap();
+        }
+        create_dir_all(left.path().join("log/sub")).unwrap();
+        write(left.path().join("log/sub/a.log"), "a").unwrap();
+        write(left.path().join("log/sub/b.txt"), "b").unwrap();
+
+        let startup = crate::startup::Startup {
+            overrides: crate::startup::CliOverrides {
+                gitignore: Some(false),
+                ..crate::startup::CliOverrides::default()
+            },
+            ..crate::startup::Startup::for_test()
+        };
+        let (left_ignore, right_ignore) = startup
+            .ignore_matchers(left.path().to_path_buf(), right.path().to_path_buf())
+            .unwrap();
+        let mut app = App::from_startup(
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            left_ignore,
+            right_ignore,
+            startup,
+        );
+        let scan = |app: &App, path: &Path| {
+            let (left_ignore, right_ignore) = app.ignore_matchers();
+            crate::diff::align_directories(
+                left.path(),
+                right.path(),
+                path,
+                false,
+                &mut left_ignore.clone(),
+                &mut right_ignore.clone(),
+                &mut |_| {},
+            )
+            .unwrap()
+        };
+        let root = scan(&app, Path::new(""));
+        app.directory_tree_mut().set_root_node(root);
+        app.flatten_tree();
+        let a_log = |app: &App| {
+            find_node(
+                app.directory_tree().root_node().unwrap(),
+                Path::new("log/sub/a.log"),
+            )
+            .map(|node| (node.left.is_some(), node.right.is_some()))
+        };
+        assert_eq!(a_log(&app), Some((true, false)));
+
+        // Copy as a confirmed copy would, exactly the entries the scan listed.
+        for (relative, is_dir) in app
+            .scanned_subtree_entries(Path::new("log"), Side::Left)
+            .unwrap()
+        {
+            let destination = right.path().join("log").join(&relative);
+            if is_dir {
+                create_dir_all(destination).unwrap();
+            } else {
+                create_dir_all(destination.parent().unwrap()).unwrap();
+                std::fs::copy(left.path().join("log").join(&relative), destination).unwrap();
+            }
+        }
+        assert!(right.path().join("log/sub/a.log").exists());
+
+        app.request_subtree_rescan(Path::new("log"), true);
+        let (Some(crate::scan::ScanJob::Directory(path)), None) = app.take_pending() else {
+            panic!("a subtree rescan was requested");
+        };
+        let generation = app.scan_mut().begin();
+        let node = scan(&app, &path);
+        app.apply_subtree_scan_result(generation, &path, node);
+
+        assert_eq!(a_log(&app), Some((true, true)));
+    }
+
     #[test]
     fn test_subtree_rescan_after_copying_a_nested_file() {
         use std::fs::{create_dir_all, write};
