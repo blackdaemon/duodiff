@@ -39,6 +39,7 @@ pub mod theme;
 pub mod ui;
 pub mod upgrade;
 pub mod view;
+pub mod watch;
 pub mod wrap;
 pub mod write;
 
@@ -112,13 +113,16 @@ where
     B::Error: 'static,
 {
     let mut commands = crate::commands::Commands::new(tx.clone());
+    let mut watching = watch::Watching::default();
     loop {
         if app.should_quit() {
             break;
         }
         // Start what the last event asked for before drawing, so the frame
-        // already shows a requested scan in flight.
-        scan::run_requests::<terminal::RealTerminalGuard>(app, &tx);
+        // already shows a requested scan in flight. Watch before scanning,
+        // so a change made while the scan reads is not missed.
+        watch::run_requests(app, &mut watching, &tx);
+        scan::run_requests::<terminal::RealTerminalGuard>(app, &tx, watching.ready());
         // Keep the inline File Diff panel's session matching the selected
         // Directory Tree row before the load it may just have queued runs
         // (ADR-0008); frame preparation itself must not start loads.
@@ -177,6 +181,18 @@ where
                 }
                 AppEvent::CommandFailed { message } => {
                     app.set_status(message, true);
+                }
+                AppEvent::DiskChanged(paths) => {
+                    app.apply_disk_changes(&paths);
+                }
+                AppEvent::WatchFailed(message) => {
+                    app.set_status(format!("Cannot watch for changes: {message}"), true);
+                }
+                AppEvent::NotWatched(dirs) => {
+                    app.report_not_watched(&dirs);
+                }
+                AppEvent::WatchTooSlow(dir) => {
+                    app.report_watch_too_slow(&dir);
                 }
                 AppEvent::Tick => {
                     app.scan_mut().tick();
@@ -484,6 +500,7 @@ mod tests {
             crate::ignore::IgnoreMatcher::default(),
             crate::ignore::IgnoreMatcher::default(),
             7,
+            None,
             tx,
         );
 

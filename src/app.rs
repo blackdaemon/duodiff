@@ -318,8 +318,131 @@ impl App {
         if !self.scan.finish(generation) {
             return false;
         }
+        let changed = self.directory_tree.differs_at(Path::new(""), &node);
         self.directory_tree.adopt(node);
+        if changed {
+            self.report_change_on_disk(Path::new(""));
+        }
+        self.file_diff.follow_rows(self.directory_tree.rows());
         true
+    }
+
+    /// Tell the user the Directory Tree changed under `path` after changes
+    /// on disk, when they are looking at it and did not ask for the scan.
+    fn report_change_on_disk(&mut self, path: &Path) {
+        if !self.scan.finished_for_change() || self.view_mode() != ViewMode::DirectoryTree {
+            return;
+        }
+        let message = if path.as_os_str().is_empty() {
+            "Updated the tree after changes on disk".to_string()
+        } else {
+            let shown = path.to_string_lossy().replace('\\', "/");
+            format!("Updated '{shown}/' after changes on disk")
+        };
+        self.set_status(message, false);
+    }
+
+    /// Follow `paths`, changed on disk outside duodiff: rescan the directory
+    /// that covers them in the background, and reload File Diff when its pair
+    /// is among them. Changes to what a scan leaves out are ignored.
+    pub fn apply_disk_changes(&mut self, paths: &[PathBuf]) {
+        if !self.settings.watch() {
+            return;
+        }
+        if self.file_pair.is_none() {
+            if let Some(dir) = self.changed_directory(paths) {
+                self.scan.request_after_change(dir);
+            }
+        }
+        self.follow_disk_changes_in_file_diff(paths);
+    }
+
+    /// The deepest directory, relative to both roots, that holds every
+    /// change in `paths` a scan would see; `None` when it sees none of them.
+    fn changed_directory(&mut self, paths: &[PathBuf]) -> Option<PathBuf> {
+        let mut covering: Option<PathBuf> = None;
+        for side in Side::BOTH {
+            let root = self.roots.side_mut(side);
+            let mut ignored_dirs = std::collections::HashMap::new();
+            for path in paths {
+                let Ok(relative) = path.strip_prefix(&root.path) else {
+                    continue;
+                };
+                if change_is_ignored(&mut root.ignore, &mut ignored_dirs, path, relative) {
+                    continue;
+                }
+                let dir = relative.parent().unwrap_or(Path::new(""));
+                covering = Some(match covering {
+                    Some(earlier) => crate::scan::common_ancestor(&earlier, dir),
+                    None => dir.to_path_buf(),
+                });
+            }
+        }
+        covering
+    }
+
+    /// Reload File Diff when one of `paths` is a side of its pair: in the
+    /// background, keeping where it is scrolled to, and only when there are
+    /// no staged changes for the reload to throw away.
+    fn follow_disk_changes_in_file_diff(&mut self, paths: &[PathBuf]) {
+        if self.file_pair.is_none() && self.file_diff.opened_row().is_none() {
+            return;
+        }
+        let Some(sources) = self.compared_pair().map(|pair| pair.sources()) else {
+            return;
+        };
+        let Some(changed) = Side::BOTH.into_iter().find_map(|side| {
+            let source = sources.side(side);
+            (source.is_written_to_disk() && paths.iter().any(|p| p == source.path()))
+                .then(|| source.path().to_path_buf())
+        }) else {
+            return;
+        };
+        let hint = self.external_diff_hint();
+        if !self.file_diff.refresh(sources, hint) {
+            self.report_staged_kept(&changed);
+        }
+    }
+
+    fn report_staged_kept(&mut self, changed: &Path) {
+        let name = changed
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| changed.display().to_string());
+        self.set_status(
+            format!("'{name}' changed on disk; staged changes kept"),
+            true,
+        );
+    }
+
+    /// What to watch for changes on disk: both roots and everything under
+    /// them, or the folder of each file of a file pair. Nothing when the
+    /// Settings turn watching off.
+    pub(crate) fn watch_targets(&self) -> Vec<crate::watch::WatchTarget> {
+        if !self.settings.watch() {
+            return Vec::new();
+        }
+        let mut targets: Vec<crate::watch::WatchTarget> = match &self.file_pair {
+            Some(pair) => Side::BOTH
+                .into_iter()
+                .map(|side| pair.side(side).source())
+                .filter(|source| source.is_written_to_disk())
+                .filter_map(|source| source.path().parent().map(Path::to_path_buf))
+                .map(|dir| crate::watch::WatchTarget {
+                    dir,
+                    recursive: false,
+                })
+                .collect(),
+            None => Side::BOTH
+                .into_iter()
+                .map(|side| crate::watch::WatchTarget {
+                    dir: self.roots.side(side).path.clone(),
+                    recursive: true,
+                })
+                .collect(),
+        };
+        targets.dedup();
+        targets
     }
 
     /// Take a progress report from background scan `generation`.
@@ -355,6 +478,36 @@ impl App {
 
     pub(crate) fn prepare_diff_viewport(&mut self, visible_height: usize, pane_inner_width: usize) {
         self.diff_mut().set_frame(visible_height, pane_inner_width);
+    }
+
+    /// Tell the user these directories, on the network filesystems named,
+    /// are not watched, and how to see changes made there.
+    pub(crate) fn report_not_watched(&mut self, dirs: &[(PathBuf, String)]) {
+        let named: Vec<String> = dirs
+            .iter()
+            .map(|(dir, fs_type)| format!("{} ({fs_type})", dir.display()))
+            .collect();
+        let refresh = self.keymap().hint(crate::commands::Command::Refresh);
+        self.set_status(
+            format!(
+                "Not watching {}: a network filesystem does not report changes made elsewhere; press {refresh} to rescan",
+                named.join(" and ")
+            ),
+            false,
+        );
+    }
+
+    /// Tell the user `dir` is not watched because setting up its watches
+    /// took too long, and how to see changes made there.
+    pub(crate) fn report_watch_too_slow(&mut self, dir: &Path) {
+        let refresh = self.keymap().hint(crate::commands::Command::Refresh);
+        self.set_status(
+            format!(
+                "Not watching {}: setting up its watches took too long; press {refresh} to rescan",
+                dir.display()
+            ),
+            false,
+        );
     }
 
     /// Set a transient status message displayed in the footer.
@@ -595,9 +748,13 @@ impl App {
         if !self.scan.finish(generation) {
             return;
         }
+        let changed = self.directory_tree.differs_at(path, &node);
         if !self.directory_tree.graft_subtree(path, node) {
             self.request_rescan();
+        } else if changed {
+            self.report_change_on_disk(path);
         }
+        self.file_diff.follow_rows(self.directory_tree.rows());
     }
 
     /// The mouse capture to switch the terminal to, when a change asked for
@@ -908,6 +1065,20 @@ impl App {
                     self.set_status(message, false);
                 }
             }
+            LoadOutcome::Refreshed { info, changed } => {
+                if self.file_pair.is_some() {
+                    self.file_pair_info = info;
+                }
+                // The inline panel shows the new diff itself.
+                if inline_row.is_none() {
+                    let name = changed
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.set_status(format!("Reloaded '{name}' after a change on disk"), false);
+                }
+            }
+            LoadOutcome::RefreshKept(changed) => self.report_staged_kept(&changed),
             LoadOutcome::ReloadFailed(error) => match inline_row {
                 Some(row) => self.inline_panel.set_error(row, error),
                 None => self.set_status(format!("Reload failed: {error}"), true),
@@ -1434,6 +1605,45 @@ impl App {
         tools: impl Into<crate::diff_tool::DetectedTools>,
     ) {
         self.detected_diff_tools = tools.into();
+    }
+}
+
+/// Whether a scan leaves out the change at `path`, `relative` to its root:
+/// it or a directory above it is excluded. A path no longer there may have
+/// been either a file or a directory, so it counts as excluded only when it
+/// would be as both, and a change is never lost to the guess. `ignored_dirs`
+/// remembers the verdict on each directory above, for the rest of a burst.
+fn change_is_ignored(
+    ignore: &mut IgnoreMatcher,
+    ignored_dirs: &mut std::collections::HashMap<PathBuf, bool>,
+    path: &Path,
+    relative: &Path,
+) -> bool {
+    if relative.as_os_str().is_empty() {
+        return false;
+    }
+    let mut is_ignored =
+        |relative: &Path, is_dir: bool| ignore.is_ignored(relative, is_dir).unwrap_or(false);
+    for dir in relative
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| !dir.as_os_str().is_empty())
+    {
+        let ignored = match ignored_dirs.get(dir) {
+            Some(&ignored) => ignored,
+            None => {
+                let ignored = is_ignored(dir, true);
+                ignored_dirs.insert(dir.to_path_buf(), ignored);
+                ignored
+            }
+        };
+        if ignored {
+            return true;
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => is_ignored(relative, meta.is_dir()),
+        Err(_) => is_ignored(relative, false) && is_ignored(relative, true),
     }
 }
 
@@ -2716,6 +2926,145 @@ mod tests {
         app.apply_subtree_scan_result(generation, &path, node);
         assert!(!app.scan().in_progress());
         path
+    }
+
+    /// Two roots with `files` written under each, scanned into an App's
+    /// Directory Tree with every directory open.
+    fn scanned_app(files: &[&str]) -> (tempfile::TempDir, tempfile::TempDir, App) {
+        let (left, right) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for root in [left.path(), right.path()] {
+            for file in files {
+                let path = root.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, file).unwrap();
+            }
+        }
+        let mut app = App::new(left.path().to_path_buf(), right.path().to_path_buf());
+        let root = crate::diff::align_directories_with_shared_matcher(
+            left.path(),
+            right.path(),
+            Path::new(""),
+            false,
+            &IgnoreMatcher::default(),
+        )
+        .unwrap();
+        app.directory_tree_mut().set_root_node(root);
+        app.directory_tree_mut().set_all_expanded(true);
+        (left, right, app)
+    }
+
+    /// A file added on disk rescans just its directory and says so, while
+    /// the cursor stays on its row and the row on its screen line.
+    #[test]
+    fn a_change_on_disk_updates_the_tree_and_keeps_the_cursor_in_place() {
+        let files: Vec<String> = (0..20).map(|i| format!("dir/f{i:02}.txt")).collect();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let (left, right, mut app) = scanned_app(&files);
+        app.prepare_tree_viewport(5);
+        let target = app
+            .directory_tree()
+            .rows()
+            .iter()
+            .position(|row| row.relative_path == Path::new("dir/f10.txt"))
+            .unwrap();
+        // Scroll past the row, then come back up to it: it sits mid-screen.
+        app.directory_tree_mut().select_row_at(target + 3);
+        app.prepare_tree_viewport(5);
+        app.directory_tree_mut().select_row_at(target);
+        app.prepare_tree_viewport(5);
+        let line = app.directory_tree().selected_idx() - app.directory_tree().scroll_offset();
+        // Which line exactly depends on how the tree scrolls; not the top one.
+        assert!(line > 0, "the row sits below the top line: {line}");
+
+        let added = left.path().join("dir/a-new.txt");
+        std::fs::write(&added, "new").unwrap();
+        app.apply_disk_changes(std::slice::from_ref(&added));
+        assert_eq!(
+            finish_subtree_scan(&mut app, left.path(), right.path()),
+            PathBuf::from("dir")
+        );
+
+        assert_eq!(
+            app.selected_row().unwrap().relative_path,
+            PathBuf::from("dir/f10.txt")
+        );
+        assert_eq!(
+            app.directory_tree().selected_idx() - app.directory_tree().scroll_offset(),
+            line,
+            "the row stays on its screen line"
+        );
+        assert_eq!(
+            app.status_toast(),
+            Some(("Updated 'dir/' after changes on disk", false))
+        );
+    }
+
+    /// A rescan after a change on disk that finds the tree as it was — a
+    /// copy duodiff made and already showed — says nothing.
+    #[test]
+    fn a_change_on_disk_that_changes_nothing_shown_is_silent() {
+        let (left, right, mut app) = scanned_app(&["dir/a.txt"]);
+        app.apply_disk_changes(&[left.path().join("dir/a.txt")]);
+        finish_subtree_scan(&mut app, left.path(), right.path());
+        assert_eq!(app.status_toast(), None);
+    }
+
+    /// Changes a scan leaves out, inside an excluded directory or to one
+    /// no longer there, scan nothing; with watching off nothing does.
+    #[test]
+    fn changes_a_scan_leaves_out_scan_nothing() {
+        let (left, right, _) = scanned_app(&["build/out.o", "src/a.rs"]);
+        std::fs::write(left.path().join(".gitignore"), "build/\n").unwrap();
+        // The ignore rules are read when the session starts.
+        let mut app = App::new(left.path().to_path_buf(), right.path().to_path_buf());
+
+        app.apply_disk_changes(&[
+            left.path().join("build/out.o"),
+            left.path().join("build/gone/deep.o"),
+            PathBuf::from("/elsewhere/file"),
+        ]);
+        assert_eq!(app.take_pending(), (None, None));
+
+        app.change_setting(crate::settings::SettingChange::Watch(false));
+        app.apply_disk_changes(&[left.path().join("src/a.rs")]);
+        assert_eq!(app.take_pending(), (None, None));
+
+        app.change_setting(crate::settings::SettingChange::Watch(true));
+        assert_eq!(
+            app.take_pending(),
+            (Some(crate::scan::ScanJob::Full), None),
+            "turning watching on catches up with one scan"
+        );
+        app.apply_disk_changes(&[left.path().join("src/a.rs")]);
+        assert_eq!(
+            app.take_pending(),
+            (
+                Some(crate::scan::ScanJob::Directory(PathBuf::from("src"))),
+                None
+            )
+        );
+    }
+
+    /// The roots and everything under them are watched, until the Settings
+    /// turn watching off.
+    #[test]
+    fn both_roots_are_watched_unless_turned_off() {
+        let mut app = App::new(PathBuf::from("left"), PathBuf::from("right"));
+        assert_eq!(
+            app.watch_targets(),
+            vec![
+                crate::watch::WatchTarget {
+                    dir: PathBuf::from("left"),
+                    recursive: true
+                },
+                crate::watch::WatchTarget {
+                    dir: PathBuf::from("right"),
+                    recursive: true
+                },
+            ]
+        );
+        app.change_setting(crate::settings::SettingChange::Watch(false));
+        assert_eq!(app.watch_targets(), vec![]);
     }
 
     #[test]

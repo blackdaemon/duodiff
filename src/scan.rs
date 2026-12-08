@@ -35,6 +35,19 @@ pub struct ScanState {
     queued: Option<ScanJob>,
     /// A session on a file pair has no directories to scan (ADR-0004).
     never: bool,
+    /// The directory covering every change seen on disk while a scan was in
+    /// flight. That scan may have read past them already, so they are
+    /// scanned once it finishes rather than superseding it.
+    changed_meanwhile: Option<PathBuf>,
+    /// Whether the queued scan, the one being started, and the one in flight
+    /// were asked for only by changes on disk, which the user did not ask
+    /// for and is told about when they change the tree.
+    queued_for_change: bool,
+    starting_for_change: bool,
+    running_for_change: bool,
+    /// Whether the scan that finished last was one asked for by changes on
+    /// disk.
+    finished_for_change: bool,
 }
 
 impl ScanState {
@@ -81,6 +94,7 @@ impl ScanState {
     pub(crate) fn request_full(&mut self) {
         if !self.never {
             self.queued = Some(ScanJob::Full);
+            self.queued_for_change = false;
         }
     }
 
@@ -93,7 +107,37 @@ impl ScanState {
             self.request_full();
         } else if !self.never {
             self.queued = Some(ScanJob::Directory(path));
+            self.queued_for_change = false;
         }
+    }
+
+    /// Ask for a scan of the directory at `path` after something changed in
+    /// it on disk; the root itself is an empty path. A scan in flight may
+    /// have read past the change, so the change waits for it to finish
+    /// instead of superseding it; a queued scan widens to cover both.
+    pub(crate) fn request_after_change(&mut self, path: PathBuf) {
+        if self.never {
+            return;
+        }
+        if self.in_progress {
+            self.changed_meanwhile = Some(match self.changed_meanwhile.take() {
+                Some(earlier) => common_ancestor(&earlier, &path),
+                None => path,
+            });
+            return;
+        }
+        self.queued_for_change = self.queued.is_none() || self.queued_for_change;
+        self.queued = Some(match self.queued.take() {
+            None => ScanJob::covering(path),
+            Some(ScanJob::Full) => ScanJob::Full,
+            Some(ScanJob::Directory(queued)) => ScanJob::covering(common_ancestor(&queued, &path)),
+        });
+    }
+
+    /// Whether the scan that finished last was asked for only by changes on
+    /// disk.
+    pub(crate) fn finished_for_change(&self) -> bool {
+        self.finished_for_change
     }
 
     /// This session compares two files: drop any scan asked for, and every
@@ -101,10 +145,12 @@ impl ScanState {
     pub(crate) fn never_scan(&mut self) {
         self.never = true;
         self.queued = None;
+        self.changed_meanwhile = None;
     }
 
     /// The scan asked for since the last call, for the event loop to start.
     pub(crate) fn take_next(&mut self) -> Option<ScanJob> {
+        self.starting_for_change = std::mem::take(&mut self.queued_for_change);
         self.queued.take()
     }
 
@@ -114,6 +160,7 @@ impl ScanState {
         self.in_progress = true;
         self.started = Some(std::time::Instant::now());
         self.progress_count = 0;
+        self.running_for_change = std::mem::take(&mut self.starting_for_change);
         self.generation
     }
 
@@ -127,14 +174,39 @@ impl ScanState {
         self.in_progress = false;
         self.started = None;
         self.progress_count = 0;
+        self.finished_for_change = std::mem::take(&mut self.running_for_change);
+        if let Some(path) = self.changed_meanwhile.take() {
+            self.request_after_change(path);
+        }
         true
     }
 }
 
+impl ScanJob {
+    /// The scan of the directory at `path`, or of both roots for the root.
+    fn covering(path: PathBuf) -> Self {
+        if path.as_os_str().is_empty() {
+            Self::Full
+        } else {
+            Self::Directory(path)
+        }
+    }
+}
+
+/// The deepest directory both relative paths are in; empty for the root.
+pub(crate) fn common_ancestor(a: &std::path::Path, b: &std::path::Path) -> PathBuf {
+    a.components()
+        .zip(b.components())
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x)
+        .collect()
+}
+
 /// Start `job` as scan `generation`, superseding any in flight: walk `left`
 /// and `right` on a blocking thread, reporting progress and then the aligned
-/// tree, tagged with `generation`. Only the event loop starts a scan, for what
-/// [`ScanState::take_next`] hands it.
+/// tree, tagged with `generation`. The walk waits for `watch_ready`, so a
+/// change made while it reads is watched for. Only the event loop
+/// starts a scan, for what [`ScanState::take_next`] hands it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
     job: ScanJob,
@@ -144,6 +216,7 @@ pub(crate) fn start(
     mut left_ignore: crate::ignore::IgnoreMatcher,
     mut right_ignore: crate::ignore::IgnoreMatcher,
     generation: u64,
+    watch_ready: Option<crate::watch::WatchReady>,
     tx: tokio::sync::mpsc::Sender<AppEvent>,
 ) {
     let path = match &job {
@@ -165,6 +238,9 @@ pub(crate) fn start(
     });
 
     tokio::spawn(async move {
+        if let Some(ready) = &watch_ready {
+            ready.wait().await;
+        }
         let root = tokio::task::spawn_blocking(move || {
             let mut on_progress = |count: usize| {
                 let _ = prog_tx.try_send(count);
@@ -215,10 +291,11 @@ pub(crate) fn start(
 }
 
 /// Carry out what changes left for the event loop: switch the terminal's
-/// mouse capture, and start the next scan.
+/// mouse capture, and start the next scan, which waits for `watch_ready`.
 pub(crate) fn run_requests<G: crate::terminal::TerminalGuard>(
     app: &mut App,
     tx: &tokio::sync::mpsc::Sender<AppEvent>,
+    watch_ready: Option<crate::watch::WatchReady>,
 ) {
     if let Some(on) = app.take_mouse_capture() {
         if let Err(error) = G::set_mouse_capture(on) {
@@ -236,6 +313,7 @@ pub(crate) fn run_requests<G: crate::terminal::TerminalGuard>(
             left_ignore.clone(),
             right_ignore.clone(),
             generation,
+            watch_ready,
             tx.clone(),
         );
     }
@@ -246,6 +324,7 @@ mod tests {
     use super::*;
     use crate::app;
     use crate::terminal::TerminalGuard;
+    use std::path::Path;
 
     /// Progress from a superseded scan must not overwrite the count of the
     /// one in flight.
@@ -317,6 +396,87 @@ mod tests {
         );
     }
 
+    /// Changes on disk scan the deepest directory holding them all, and the
+    /// root when that is where they meet.
+    #[test]
+    fn changes_on_disk_scan_the_directory_covering_them() {
+        let mut scan = ScanState::default();
+        scan.request_after_change(PathBuf::from("a/b"));
+        scan.request_after_change(PathBuf::from("a/c/d"));
+        assert_eq!(
+            scan.take_next(),
+            Some(ScanJob::Directory(PathBuf::from("a")))
+        );
+
+        scan.request_after_change(PathBuf::from("a"));
+        scan.request_after_change(PathBuf::from("b"));
+        assert_eq!(scan.take_next(), Some(ScanJob::Full));
+
+        scan.request_full();
+        scan.request_after_change(PathBuf::from("a"));
+        assert_eq!(scan.take_next(), Some(ScanJob::Full), "covered already");
+    }
+
+    /// A scan in flight may have read past a change, so the change is
+    /// scanned once it finishes, rather than superseding it.
+    #[test]
+    fn a_change_during_a_scan_waits_for_it_to_finish() {
+        let mut scan = ScanState::default();
+        scan.request_directory(PathBuf::from("copied"));
+        scan.take_next();
+        let generation = scan.begin();
+
+        scan.request_after_change(PathBuf::from("x/y"));
+        scan.request_after_change(PathBuf::from("x/z"));
+        assert_eq!(scan.take_next(), None, "the scan in flight goes on");
+
+        assert!(scan.finish(generation));
+        assert!(!scan.finished_for_change(), "the user asked for that one");
+        assert_eq!(
+            scan.take_next(),
+            Some(ScanJob::Directory(PathBuf::from("x")))
+        );
+        let generation = scan.begin();
+        assert!(scan.finish(generation));
+        assert!(scan.finished_for_change());
+    }
+
+    /// A scan the user asked for is theirs even when a change on disk asked
+    /// for it too, so it is not reported as one that followed the disk.
+    #[test]
+    fn a_scan_the_user_asked_for_is_not_one_for_a_change() {
+        let mut scan = ScanState::default();
+        scan.request_after_change(PathBuf::from("a"));
+        scan.request_full();
+        scan.take_next();
+        let generation = scan.begin();
+        assert!(scan.finish(generation));
+        assert!(!scan.finished_for_change());
+
+        scan.request_full();
+        scan.request_after_change(PathBuf::from("a"));
+        scan.take_next();
+        let generation = scan.begin();
+        assert!(scan.finish(generation));
+        assert!(!scan.finished_for_change());
+    }
+
+    #[test]
+    fn common_ancestor_meets_where_the_paths_part() {
+        assert_eq!(
+            common_ancestor(Path::new("a/b/c"), Path::new("a/b/d")),
+            PathBuf::from("a/b")
+        );
+        assert_eq!(
+            common_ancestor(Path::new("a"), Path::new("b")),
+            PathBuf::new()
+        );
+        assert_eq!(
+            common_ancestor(Path::new(""), Path::new("a")),
+            PathBuf::new()
+        );
+    }
+
     /// A session on a file pair has no directories: whatever was asked for
     /// before it knew, and whatever is asked for after, never starts.
     #[test]
@@ -329,7 +489,78 @@ mod tests {
         scan.request_full();
         scan.request_directory(PathBuf::from("dir"));
         scan.request_directory(PathBuf::new());
+        scan.request_after_change(PathBuf::from("dir"));
         assert_eq!(scan.take_next(), None);
+    }
+
+    /// Start a full scan of two empty folders that waits for watches on the
+    /// left one, being set up, for at most `budget`.
+    fn start_waiting_scan(
+        budget: std::time::Duration,
+    ) -> (
+        tokio::sync::mpsc::Receiver<AppEvent>,
+        crate::watch::PendingSetup,
+        [tempfile::TempDir; 2],
+    ) {
+        let (left, right) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (tx, rx) = tokio::sync::mpsc::channel(10);
+        let (ready, setup) = crate::watch::pending_setup(left.path(), budget, tx.clone());
+        start(
+            ScanJob::Full,
+            left.path().to_path_buf(),
+            right.path().to_path_buf(),
+            false,
+            crate::ignore::IgnoreMatcher::default(),
+            crate::ignore::IgnoreMatcher::default(),
+            1,
+            Some(ready),
+            tx,
+        );
+        (rx, setup, [left, right])
+    }
+
+    /// The scan reads only once the watches are in place, so it misses no
+    /// change, and the watches are kept.
+    #[tokio::test]
+    async fn a_scan_walks_only_once_the_watches_are_in_place() {
+        let (mut rx, setup, _dirs) = start_waiting_scan(std::time::Duration::from_secs(30));
+
+        let early = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await;
+        assert!(early.is_err(), "the scan waits for the watches: {early:?}");
+
+        assert!(setup.finish(), "watches set up in time are kept");
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the scan runs once the watches are ready");
+        assert!(
+            matches!(event, Some(AppEvent::ScanFinished { generation: 1, .. })),
+            "{event:?}"
+        );
+    }
+
+    /// Watches that take longer than the budget do not hold the scan back:
+    /// the user is told the folder is not watched, and they are dropped when
+    /// they are done, since the scan did not wait.
+    #[tokio::test]
+    async fn a_scan_goes_ahead_without_watches_that_take_too_long() {
+        let (mut rx, setup, dirs) = start_waiting_scan(std::time::Duration::from_millis(100));
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the budget is spent");
+        assert!(
+            matches!(&event, Some(AppEvent::WatchTooSlow(dir)) if dir == dirs[0].path()),
+            "{event:?}"
+        );
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the scan runs without the watches");
+        assert!(
+            matches!(event, Some(AppEvent::ScanFinished { .. })),
+            "{event:?}"
+        );
+        assert!(!setup.finish(), "watches set up too late are dropped");
+        assert!(rx.try_recv().is_err(), "nothing more is reported");
     }
 
     /// A scan of one directory hands back that directory, for the tree to
@@ -349,6 +580,7 @@ mod tests {
             crate::ignore::IgnoreMatcher::default(),
             crate::ignore::IgnoreMatcher::default(),
             3,
+            None,
             tx,
         );
 
@@ -433,7 +665,7 @@ mod tests {
         let before = app.scan().generation();
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
 
-        run_requests::<crate::test_support::RecordingTerminalGuard>(&mut app, &tx);
+        run_requests::<crate::test_support::RecordingTerminalGuard>(&mut app, &tx, None);
 
         assert_eq!(app.scan().generation(), before + 1);
         assert_eq!(app.take_pending(), (None, None));
@@ -455,7 +687,7 @@ mod tests {
 
         select_config_row(&mut app, app::ConfigRowKind::Mouse);
         app.config_gesture(crate::app::ConfigGesture::Activate);
-        run_requests::<RecordingTerminalGuard>(&mut app, &tx);
+        run_requests::<RecordingTerminalGuard>(&mut app, &tx, None);
 
         assert_eq!(RecordingTerminalGuard::log(), ["mouse_capture(false)"]);
         assert!(!app.settings().mouse());
@@ -479,7 +711,7 @@ mod tests {
 
         select_config_row(&mut app, app::ConfigRowKind::Mouse);
         app.config_gesture(crate::app::ConfigGesture::Activate);
-        run_requests::<Refusing>(&mut app, &tx);
+        run_requests::<Refusing>(&mut app, &tx, None);
 
         assert!(app.settings().mouse(), "capture is still on");
         assert!(!app.saved_settings().mouse, "the choice is still saved");
