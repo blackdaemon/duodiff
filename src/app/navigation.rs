@@ -36,6 +36,11 @@ impl Navigation {
         true
     }
 
+    /// Whether `screen` is shown or on the way back to.
+    pub(crate) fn is_open(&self, screen: ViewMode) -> bool {
+        self.screens.contains(&screen)
+    }
+
     /// The Screen Back returns to, if any.
     pub(crate) fn below(&self) -> Option<ViewMode> {
         self.screens
@@ -126,6 +131,18 @@ mod tests {
         assert_eq!(navigation.below(), None);
         navigation.open(Help);
         assert_eq!(navigation.below(), Some(FileDiff));
+    }
+
+    #[test]
+    fn a_screen_is_open_while_shown_or_on_the_way_back() {
+        let mut navigation = Navigation::starting_on(ViewMode::DirectoryTree);
+        assert!(!navigation.is_open(ViewMode::FileDiff));
+        navigation.open(ViewMode::FileDiff);
+        navigation.open(ViewMode::Help);
+        assert!(navigation.is_open(ViewMode::FileDiff));
+        navigation.back();
+        navigation.back();
+        assert!(!navigation.is_open(ViewMode::FileDiff));
     }
 
     #[test]

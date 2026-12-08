@@ -254,8 +254,14 @@ pub enum DiffRefusal {
 }
 
 impl App {
-    /// The Compared pair: the file pair, or the selected row. `None` in a
-    /// Directory Tree session with nothing selected.
+    /// The Compared pair: the file pair, the row File Diff is open on, or
+    /// the selected row. `None` in a Directory Tree session with nothing
+    /// selected.
+    ///
+    /// The opened row answers only while the File Diff Screen is open: the
+    /// inline File Diff panel keeps the session open on the Directory Tree,
+    /// where Commands act on the selected row, whatever the session still
+    /// holds (ADR-0008).
     pub(crate) fn compared_pair(&self) -> Option<ComparedPair<'_>> {
         match &self.file_pair {
             Some(pair) => Some(ComparedPair::Files {
@@ -265,6 +271,7 @@ impl App {
             None => self
                 .file_diff
                 .opened_row()
+                .filter(|_| self.navigation.is_open(super::ViewMode::FileDiff))
                 .or_else(|| self.selected_row())
                 .map(|row| ComparedPair::Row {
                     row,

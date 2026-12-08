@@ -322,6 +322,9 @@ pub fn draw(f: &mut Frame, screen: &crate::view::ScreenView<'_>) {
             let layout = tree_layout(&view.layout_inputs, f.area());
             draw_top_bar_content(f, &screen.top_bar, layout.top_bar);
             draw_tree_content(f, &view.content, &layout);
+            if let (Some(area), Some(inline)) = (layout.inline, &view.inline) {
+                draw_inline_panel(f, inline, area, screen.top_bar.theme);
+            }
             draw_footer(f, &view.footer, layout.footer);
         }
         crate::view::BaseScreenView::FileDiff(view) => {
@@ -1300,6 +1303,51 @@ fn push_diff_display_cells(
             },
             highlight: DiffLineHighlight::None,
         });
+    }
+}
+
+/// Paint the inline File Diff panel below the Directory Tree panes: a
+/// bordered box with a placeholder (loading, or no file selected), an
+/// unsupported-file message, or the same diff content full-screen File Diff
+/// paints, windowed to the panel's own height (ADR-0008).
+fn draw_inline_panel(
+    f: &mut Frame,
+    view: &crate::view::InlinePanelView<'_>,
+    area: Rect,
+    theme: Theme,
+) {
+    let block = Block::bordered()
+        .title(" File Diff ")
+        .style(theme.base_style())
+        .border_style(Style::default().fg(theme.dim));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    match view {
+        crate::view::InlinePanelView::NoFile => {
+            let line = Line::from(Span::styled(
+                "Select a file to see its diff",
+                Style::default().fg(theme.dim),
+            ));
+            f.render_widget(Paragraph::new(line), inner);
+        }
+        crate::view::InlinePanelView::Loading => {
+            let line = Line::from(Span::styled("Loading…", Style::default().fg(theme.dim)));
+            f.render_widget(Paragraph::new(line), inner);
+        }
+        crate::view::InlinePanelView::Unsupported(message) => {
+            let line = Line::from(Span::styled(
+                message.to_string(),
+                Style::default().fg(theme.warn),
+            ));
+            f.render_widget(Paragraph::new(line), inner);
+        }
+        crate::view::InlinePanelView::Ready {
+            diff,
+            layout_inputs,
+        } => {
+            let diff_layout = crate::layout::diff_layout(layout_inputs, inner);
+            draw_diff_content(f, diff, &diff_layout);
+        }
     }
 }
 
@@ -2690,6 +2738,75 @@ mod tests {
         );
     }
 
+    /// The inline File Diff panel paints below the tree panes, with a
+    /// placeholder while loading, and is absent entirely when its Command
+    /// has not enabled it.
+    #[test]
+    fn test_draw_tree_content_shows_the_inline_panel_once_enabled() {
+        let backend = TestBackend::new(120, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::write(left.path().join("a.txt"), "left\n").unwrap();
+        std::fs::write(right.path().join("a.txt"), "right\n").unwrap();
+        let mut app = App::new(left.path().to_path_buf(), right.path().to_path_buf());
+        app.directory_tree_mut()
+            .set_flat_rows(vec![crate::app::FlatRow {
+                relative_path: PathBuf::from("a.txt"),
+                name: "a.txt".to_string(),
+                left: Some(crate::test_support::file_info(false)),
+                right: Some(crate::test_support::file_info(false)),
+                ..Default::default()
+            }]);
+        app.apply_filter();
+
+        draw_frame(&mut terminal, &mut app);
+        let before = format!("{:?}", terminal.backend().buffer());
+        assert!(
+            !before.contains("File Diff"),
+            "disabled by default: no panel"
+        );
+
+        app.toggle_inline_file_diff();
+        app.sync_inline_file_diff();
+        draw_frame(&mut terminal, &mut app);
+        let loading = format!("{:?}", terminal.backend().buffer());
+        assert!(loading.contains("File Diff"), "{loading}");
+        assert!(loading.contains("Loading"), "{loading}");
+
+        app.finish_file_diff_load();
+        draw_frame(&mut terminal, &mut app);
+        let ready = format!("{:?}", terminal.backend().buffer());
+        assert!(ready.contains("left"), "{ready}");
+        assert!(ready.contains("right"), "{ready}");
+    }
+
+    /// A directory row keeps the enabled panel on screen with a placeholder,
+    /// so moving through the tree does not make it vanish and reappear.
+    #[test]
+    fn test_draw_tree_content_keeps_the_inline_panel_on_a_directory_row() {
+        let backend = TestBackend::new(120, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+        app.directory_tree_mut()
+            .set_flat_rows(vec![crate::app::FlatRow {
+                relative_path: PathBuf::from("sub"),
+                name: "sub".to_string(),
+                left: Some(crate::test_support::file_info(true)),
+                right: Some(crate::test_support::file_info(true)),
+                ..Default::default()
+            }]);
+        app.apply_filter();
+        app.toggle_inline_file_diff();
+        app.sync_inline_file_diff();
+
+        draw_frame(&mut terminal, &mut app);
+        let buffer = format!("{:?}", terminal.backend().buffer());
+        assert!(buffer.contains("File Diff"), "{buffer}");
+        assert!(buffer.contains("Select a file to see its diff"), "{buffer}");
+    }
+
     #[test]
     fn test_disclosure_marker_and_display_name_keep_files_and_directories_aligned() {
         // Every prefix is two columns wide, so both panes stay aligned whatever
@@ -2910,7 +3027,11 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let method = crate::upgrade::InstallMethod::Standalone;
 
-        let inputs = TreeLayoutInputs { footer_rows: 1 };
+        let inputs = TreeLayoutInputs {
+            footer_rows: 1,
+            inline_panel_requested: false,
+            inline_panel_percent: 50,
+        };
         let layout = tree_layout(&inputs, Rect::new(0, 0, 120, 20));
         let view = FooterView {
             rows: vec![FooterRow::Scanning {
@@ -3921,6 +4042,7 @@ mod tests {
             indicator: Rect::new(55, 1, 4, 16),
             right: Rect::new(59, 1, 61, 16),
             footer: Rect::new(0, 17, 120, 3),
+            inline: None,
         };
 
         terminal
@@ -3972,6 +4094,7 @@ mod tests {
             indicator: Rect::new(55, 1, 4, 16),
             right: Rect::new(59, 1, 61, 16),
             footer: Rect::new(0, 17, 120, 3),
+            inline: None,
         };
 
         terminal
@@ -4015,6 +4138,7 @@ mod tests {
             indicator: Rect::new(13, 1, 4, 8),
             right: Rect::new(17, 1, 13, 8),
             footer: Rect::new(0, 9, 30, 1),
+            inline: None,
         };
 
         terminal
@@ -4037,7 +4161,11 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let method = crate::upgrade::InstallMethod::Standalone;
 
-        let inputs = TreeLayoutInputs { footer_rows: 2 };
+        let inputs = TreeLayoutInputs {
+            footer_rows: 2,
+            inline_panel_requested: false,
+            inline_panel_percent: 50,
+        };
         let layout = tree_layout(&inputs, Rect::new(0, 0, 120, 20));
         assert_eq!(
             layout.footer.height, 2,
@@ -4117,6 +4245,7 @@ mod tests {
             indicator: Rect::new(55, 1, 4, 17),
             right: Rect::new(59, 1, 61, 17),
             footer: Rect::new(0, 18, 120, 2),
+            inline: None,
         };
 
         terminal
@@ -4177,6 +4306,7 @@ mod tests {
             indicator: Rect::new(24, 1, 4, 10),
             right: Rect::new(28, 1, 24, 10),
             footer: Rect::new(0, 11, 52, 1),
+            inline: None,
         };
 
         terminal
@@ -4210,7 +4340,11 @@ mod tests {
         let right_root = PathBuf::from("/right");
         let method = crate::upgrade::InstallMethod::Standalone;
 
-        let inputs = TreeLayoutInputs { footer_rows: 1 };
+        let inputs = TreeLayoutInputs {
+            footer_rows: 1,
+            inline_panel_requested: false,
+            inline_panel_percent: 50,
+        };
         let area = Rect::new(0, 0, 120, 20);
         let layout = tree_layout(&inputs, area);
         let top_bar_view = TopBarView {
@@ -4577,6 +4711,7 @@ mod tests {
             indicator: Rect::new(58, 1, 4, 18),
             right: Rect::new(62, 1, 58, 18),
             footer: Rect::new(0, 19, 120, 1),
+            inline: None,
         };
 
         terminal
@@ -4624,7 +4759,11 @@ mod tests {
         };
         let method = crate::upgrade::InstallMethod::Standalone;
 
-        let inputs = TreeLayoutInputs { footer_rows: 2 };
+        let inputs = TreeLayoutInputs {
+            footer_rows: 2,
+            inline_panel_requested: false,
+            inline_panel_percent: 50,
+        };
         let layout = tree_layout(&inputs, Rect::new(0, 0, 120, 20));
         let view = FooterView {
             rows: vec![
@@ -4680,7 +4819,11 @@ mod tests {
         };
         let method = crate::upgrade::InstallMethod::Standalone;
 
-        let inputs = TreeLayoutInputs { footer_rows: 2 };
+        let inputs = TreeLayoutInputs {
+            footer_rows: 2,
+            inline_panel_requested: false,
+            inline_panel_percent: 50,
+        };
         let layout = tree_layout(&inputs, Rect::new(0, 0, 120, 20));
         let view = FooterView {
             rows: vec![
@@ -4738,7 +4881,11 @@ mod tests {
         };
         let method = crate::upgrade::InstallMethod::Standalone;
 
-        let inputs = TreeLayoutInputs { footer_rows: 2 };
+        let inputs = TreeLayoutInputs {
+            footer_rows: 2,
+            inline_panel_requested: false,
+            inline_panel_percent: 50,
+        };
         let layout = tree_layout(&inputs, Rect::new(0, 0, width, 20));
         let view = FooterView {
             rows: vec![
@@ -4789,7 +4936,11 @@ mod tests {
             "Cannot open diff: binary file not supported: …/data.bin (press D for external diff)";
         let method = crate::upgrade::InstallMethod::Standalone;
 
-        let inputs = TreeLayoutInputs { footer_rows: 2 };
+        let inputs = TreeLayoutInputs {
+            footer_rows: 2,
+            inline_panel_requested: false,
+            inline_panel_percent: 50,
+        };
         let layout = tree_layout(&inputs, Rect::new(0, 0, width, 20));
         let view = FooterView {
             rows: vec![
@@ -6603,6 +6754,7 @@ mod tests {
             indicator: Rect::new(58, 1, 4, 18),
             right: Rect::new(62, 1, 58, 18),
             footer: Rect::new(0, 19, 120, 1),
+            inline: None,
         };
 
         terminal
@@ -7116,6 +7268,7 @@ mod tests {
             indicator: Rect::new(48, 1, 4, 18),
             right: Rect::new(52, 1, 48, 18),
             footer: Rect::new(0, 19, 100, 1),
+            inline: None,
         };
         terminal
             .draw(|f| draw_footer(f, &footer_view, wide_layout.footer))
@@ -7136,6 +7289,7 @@ mod tests {
             indicator: Rect::new(18, 1, 4, 18),
             right: Rect::new(22, 1, 18, 18),
             footer: Rect::new(0, 19, 40, 1),
+            inline: None,
         };
         med_term
             .draw(|f| draw_footer(f, &footer_view, med_layout.footer))
@@ -7153,6 +7307,7 @@ mod tests {
             indicator: Rect::new(10, 1, 4, 18),
             right: Rect::new(14, 1, 11, 18),
             footer: Rect::new(0, 19, 25, 1),
+            inline: None,
         };
         narrow_term
             .draw(|f| draw_footer(f, &footer_view, narrow_layout.footer))
