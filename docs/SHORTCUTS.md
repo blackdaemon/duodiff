@@ -51,8 +51,15 @@ Each pane's bottom border shows the selected row as `n/N` among currently visibl
 | --- | --- |
 | `j` / `Down` | Move selection down |
 | `k` / `Up` | Move selection up |
-| `Ctrl+f` | Page selection down (about one screen) |
-| `Ctrl+b` | Page selection up (about one screen) |
+| `Ctrl+f` / `PageDown` | Page selection down (about one screen) |
+| `Ctrl+b` / `PageUp` | Page selection up (about one screen) |
+| `Ctrl+d` / `Ctrl+u` | Move selection down / up by half a screen |
+| `gg` / `Home` | Select the first row |
+| `G` / `End` | Select the last row |
+| `Ctrl+e` / `Ctrl+y` | Scroll the view down / up one row. The selection moves only as far as it must to stay on screen. |
+| `zz` / `zt` / `zb` | Scroll so the selection is in the middle / at the top / at the bottom of the view |
+| `m` + letter | Mark the selected row under that letter. Marks follow the path, so they survive a rescan, a collapse, or a filter. |
+| `'` or `` ` `` + letter | Select the marked row again, expanding the directories above it. |
 | `h` / `Left` | Collapse selected directory |
 | `l` / `Right` | Expand selected directory |
 | `Space` | Toggle directory expansion (collapse if expanded, expand if collapsed) |
@@ -63,6 +70,8 @@ Each pane's bottom border shows the selected row as `n/N` among currently visibl
 | `Tab` | Switch focus between the Left and Right panes |
 | `1` | Focus the Left pane directly |
 | `2` | Focus the Right pane directly |
+
+The selection keeps `scrolloff` rows (default 5) visible above and below it as it moves; see [Configuration](CONFIGURATION.md).
 
 ### Actions
 
@@ -81,7 +90,7 @@ Symlink policy: directory scans **do not follow** symlinks (they appear as leaf 
 | `r` | **Manual Re-scan**: Force a manual re-scan of the comparison directories. |
 | `s` | **Swap Directories**: Swap the left and right comparison directories and trigger a re-scan; the selection stays on the same row through it. |
 | `q` | **Quit**: Exit the application. |
-| `Esc` | **Clear Filter / Quit**: With a filter applied (pattern or diffs-only), clear it and restore the full tree. Only when there is nothing left to dismiss does `Esc` quit. |
+| `Esc` | **Clear Filter**: With a filter applied (pattern or diffs-only), clear it and restore the full tree. `Esc` never quits; only `q` does. |
 | `?` | **Help**: Open the Help screen (opens on the Directory Tree topic). |
 
 ---
@@ -100,8 +109,15 @@ The built-in viewer only accepts UTF-8 text files up to **10 MiB** per side. B
 | --- | --- |
 | `j` / `Down` | Scroll diff content down by one line |
 | `k` / `Up` | Scroll diff content up by one line |
-| `Ctrl+f` | Page scroll diff content down (about one screen) |
-| `Ctrl+b` | Page scroll diff content up (about one screen) |
+| `Ctrl+f` / `PageDown` | Page scroll diff content down (about one screen) |
+| `Ctrl+b` / `PageUp` | Page scroll diff content up (about one screen) |
+| `Ctrl+d` / `Ctrl+u` | Scroll diff content down / up by half a screen |
+| `gg` / `Home` | Scroll to the top |
+| `G` / `End` | Scroll to the bottom |
+| `Ctrl+e` / `Ctrl+y` | Scroll diff content down / up by one line |
+| `zz` / `zt` / `zb` | Scroll so the current line is in the middle / at the top / at the bottom of the view. `[` / `]` then stage the change block at that line. |
+| `m` + letter | Mark the current line under that letter. A mark keeps its line through staging; opening another file pair clears them. |
+| `'` or `` ` `` + letter | Return to the marked line. |
 | `Left` / `Right` | Scroll diff content horizontally (only when line wrap is disabled) |
 | `N` / `Alt+Down` | Jump to the next change block (skips unchanged lines) |
 | `P` / `Alt+Up` | Jump to the previous change block (skips unchanged lines) |
@@ -156,7 +172,7 @@ In **Global exclusions**, `a` adds, `Enter` edits, `d` deletes, `r` restores the
 | `Esc` *(In Filter Input)* | Cancel filter editing and revert to previous pattern. |
 | `Enter` *(In Filter Input)* | Commit and apply the filter pattern to the tree view. |
 | `Backspace` *(With committed filter)* | Pressing `Backspace` when the filter is not active clears the committed filter pattern. |
-| `Esc` *(With committed filter)* | Pressing `Esc` when the filter is not active clears the committed filter instead of quitting. |
+| `Esc` *(With committed filter)* | Pressing `Esc` when the filter is not active clears the committed filter. |
 
 ---
 

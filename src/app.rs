@@ -19,6 +19,7 @@ pub use compared_pair::{
 pub use config::{
     ConfigContext, ConfigGesture, ConfigIntent, ConfigRowKind, ConfigState, ExclusionEditorState,
 };
+pub(crate) use directory_tree::MarkJump;
 pub use directory_tree::{DirectoryTreeState, FlatRow};
 pub use file_diff::FileDiffState;
 pub use help::{HelpState, HelpTopic};
@@ -158,6 +159,9 @@ pub struct App {
     install_method: crate::upgrade::InstallMethod,
     help: HelpState,
     should_quit: bool,
+    /// The first key of a two-key gesture (`gg`, `zz`, `ma`, `'a`); the next
+    /// key either completes it or is handled as itself.
+    pending_prefix: Option<crate::keymap::Prefix>,
     /// The runtime key bindings (ADR-0003), with the config's `[keys]`
     /// section applied (Issue #339).
     keymap: crate::keymap::Keymap,
@@ -190,6 +194,7 @@ impl App {
             update_check_store,
             ..
         } = startup;
+        let scrolloff = settings.scrolloff;
 
         Self {
             roots: Pair::new(
@@ -215,7 +220,11 @@ impl App {
             palette: PaletteState::default(),
             confirm_modal: None,
             status_message,
-            directory_tree: DirectoryTreeState::default(),
+            directory_tree: {
+                let mut tree = DirectoryTreeState::default();
+                tree.set_scrolloff(scrolloff);
+                tree
+            },
             // A session starts on the left pane.
             active_side: Side::Left,
             update_available,
@@ -223,6 +232,7 @@ impl App {
             install_method,
             help: HelpState::default(),
             should_quit: false,
+            pending_prefix: None,
             keymap,
         }
     }
@@ -979,6 +989,16 @@ impl App {
     /// The Directory Tree: its tree, expand state, rows, filter, and cursor.
     pub(crate) fn directory_tree(&self) -> &DirectoryTreeState {
         &self.directory_tree
+    }
+
+    /// Remember the first key of a two-key gesture.
+    pub(crate) fn set_pending_prefix(&mut self, prefix: crate::keymap::Prefix) {
+        self.pending_prefix = Some(prefix);
+    }
+
+    /// The first key of a two-key gesture the previous key started, clearing it.
+    pub(crate) fn take_pending_prefix(&mut self) -> Option<crate::keymap::Prefix> {
+        self.pending_prefix.take()
     }
 
     /// Drive the Directory Tree. Each operation leaves it consistent.
@@ -3971,10 +3991,11 @@ mod tests {
 
         crate::view::prepare_frame(&mut app, Rect::new(0, 0, 80, 24));
         assert_eq!(app.directory_tree().visible_height(), 20);
+        // The default scrolloff keeps 5 rows below row 30: 30 + 5 + 1 - 20.
         assert_eq!(
             app.directory_tree().scroll_offset(),
-            11,
-            "selection scrolled into view"
+            16,
+            "selection scrolled into view with its scrolloff margin"
         );
     }
 }
