@@ -745,7 +745,7 @@
     </div>
     <p class="note"><b style="color:var(--warn)">≈</b> is the honest answer when nothing read the
       bytes: in Fast mode the sizes match but the timestamps differ; in Precise mode a side could
-      not be read or hashed. Switching to Precise mode with <kbd>c</kbd> resolves it.</p>
+      not be read. Switching to Precise mode with <kbd>c</kbd> resolves it.</p>
   </div>
 </section>
 
@@ -758,8 +758,8 @@
     <div class="grid">
       <div class="feature-card">
         <h3>Two scan modes</h3>
-        <p>Fast compares size and modification time; Precise compares a streaming SHA-256 of the
-          contents. <kbd>c</kbd> switches and persists the choice; <code>--scan-mode</code>
+        <p>Fast compares size and modification time; Precise compares the contents byte
+          by byte. <kbd>c</kbd> switches and persists the choice; <code>--scan-mode</code>
           overrides it for one session.</p>
       </div>
       <div class="feature-card">
