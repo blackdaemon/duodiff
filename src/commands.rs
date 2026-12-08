@@ -900,6 +900,20 @@ fn listed(app: &App, command: Command) -> Option<(&'static str, Availability)> {
                 | Id::FocusRight
         ) {
         Availability::Refused("file diff is loading".into())
+    } else if app.copy().in_progress()
+        && matches!(
+            command,
+            Id::CopyLeftToRight
+                | Id::CopyRightToLeft
+                | Id::SwapPaths
+                | Id::ToggleScan
+                | Id::Refresh
+                | Id::SaveStaged
+        )
+    {
+        // Another write, or a new tree listed while the copy writes, would
+        // race it. Quitting stays possible, to get out of a stalled copy.
+        Availability::Refused("a copy is in progress".into())
     } else {
         availability
     };
@@ -946,7 +960,7 @@ mod tests {
         commands: Commands,
         app: App,
         terminal: FakeTerminalHandoff,
-        _rx: tokio::sync::mpsc::Receiver<AppEvent>,
+        rx: tokio::sync::mpsc::Receiver<AppEvent>,
     }
 
     impl Harness {
@@ -960,7 +974,7 @@ mod tests {
                 commands: Commands::new(tx),
                 app: App::new(left, right),
                 terminal: FakeTerminalHandoff::default(),
-                _rx: rx,
+                rx,
             }
         }
 
@@ -976,6 +990,31 @@ mod tests {
                     &mut self.terminal,
                 )
                 .unwrap()
+        }
+
+        /// Wait for the background copy a confirmation started, and apply
+        /// what it reports, as the event loop does.
+        async fn finish_copy(&mut self) {
+            loop {
+                let event = tokio::time::timeout(std::time::Duration::from_secs(5), self.rx.recv())
+                    .await
+                    .expect("the copy should finish")
+                    .expect("the channel stays open");
+                match event {
+                    AppEvent::CopyProgress(done) => self.app.apply_copy_progress(done),
+                    AppEvent::CopyFinished {
+                        relative_path,
+                        name,
+                        destination,
+                        result,
+                    } => {
+                        self.app
+                            .apply_copy_finished(&relative_path, &name, &destination, result);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
         }
 
         fn answer(&mut self, action: app::ConfirmAction) -> Outcome {
@@ -1486,9 +1525,20 @@ mod tests {
 
         harness.ask(Command::CopyLeftToRight);
         let outcome = harness.answer(app::ConfirmAction::CopyLeftToRight);
+        assert_eq!(
+            outcome,
+            Outcome::Completed,
+            "the copy runs in the background"
+        );
+        assert!(harness.app.copy().in_progress());
+        harness.finish_copy().await;
 
-        let Outcome::Failed { message } = outcome else {
-            panic!("expected a failure outcome, got {outcome:?}");
+        assert!(!harness.app.copy().in_progress());
+        let Some((message, true)) = harness.app.status_toast() else {
+            panic!(
+                "expected an error toast, got {:?}",
+                harness.app.status_toast()
+            );
         };
         assert!(
             message.starts_with("Copy failed:"),
@@ -1633,6 +1683,40 @@ mod tests {
         );
     }
 
+    /// While a copy runs, Commands that would write or list a new tree are
+    /// refused; browsing and quitting are not.
+    #[tokio::test]
+    async fn a_running_copy_holds_back_other_writes() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::write(left.path().join("a.txt"), "left").unwrap();
+        let mut harness = Harness::rooted(left.path().to_path_buf(), right.path().to_path_buf());
+        harness.app.set_root_node(scanned(vec![
+            differing_node("a.txt"),
+            differing_node("b.txt"),
+        ]));
+        harness.ask(Command::CopyLeftToRight);
+        harness.answer(app::ConfirmAction::CopyLeftToRight);
+
+        for command in [
+            Command::CopyLeftToRight,
+            Command::SwapPaths,
+            Command::Refresh,
+            Command::ToggleScan,
+        ] {
+            assert_eq!(
+                harness.reason_for(command).as_deref(),
+                Some("a copy is in progress"),
+                "{command:?}"
+            );
+        }
+        assert_eq!(harness.reason_for(Command::Quit), None);
+        assert_eq!(harness.reason_for(Command::Filter), None);
+
+        harness.finish_copy().await;
+        assert_eq!(harness.reason_for(Command::Refresh), None);
+    }
+
     /// Issue #282: a confirmed copy reports one canonical result, and the
     /// approval it consumed cannot be replayed against a new selection.
     #[tokio::test]
@@ -1650,10 +1734,10 @@ mod tests {
         harness.ask(Command::CopyLeftToRight);
         assert_eq!(
             harness.answer(app::ConfirmAction::CopyLeftToRight),
-            Outcome::Message {
-                text: "Copied 'a.txt'".to_string(),
-            }
+            Outcome::Completed
         );
+        harness.finish_copy().await;
+        assert_eq!(harness.app.status_toast(), Some(("Copied 'a.txt'", false)));
         assert_eq!(
             std::fs::read_to_string(right.path().join("a.txt")).unwrap(),
             "left"

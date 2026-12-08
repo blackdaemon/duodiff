@@ -399,17 +399,33 @@ pub fn draw_footer(f: &mut Frame, view: &FooterView<'_>, area: Rect) {
 fn draw_loading_content(f: &mut Frame, view: &crate::view::LoadingView, area: Rect) {
     let popup = crate::layout::loading_popup(area);
     let theme = view.theme;
-    let (title, label, progress) = match view.task {
+    let mut bar = None;
+    let (title, label, progress) = match &view.task {
         crate::view::LoadingTask::FileDiff => (
             " File Diff ",
-            "Loading file diff…",
+            "Loading file diff…".to_string(),
             format!("{}s elapsed", view.seconds),
         ),
         crate::view::LoadingTask::DirectoryTree { count } => (
             " Directory Tree ",
-            "Scanning directory trees…",
+            "Scanning directory trees…".to_string(),
             format!("{count} items scanned · {}s elapsed", view.seconds),
         ),
+        crate::view::LoadingTask::Copy { name, done, total } => {
+            bar = Some(copy_fraction(*done, *total));
+            (
+                " Copy ",
+                format!("Copying '{name}'…"),
+                format!(
+                    "{} / {} files · {} / {} · {}s",
+                    done.files,
+                    total.files,
+                    format_size(done.bytes),
+                    format_size(total.bytes),
+                    view.seconds
+                ),
+            )
+        }
     };
     f.render_widget(ClearOverlay, popup);
     let padding = if popup.height >= 7 && popup.width >= 30 {
@@ -426,18 +442,54 @@ fn draw_loading_content(f: &mut Frame, view: &crate::view::LoadingView, area: Re
         .padding(Padding::uniform(padding));
     let inner = block.inner(popup);
     f.render_widget(block, popup);
+    let middle = match bar {
+        Some(fraction) => progress_bar_line(fraction, inner.width, theme),
+        None => Line::default(),
+    };
     let lines = vec![
         Line::from(Span::styled(
-            format!("{} {label}", spinner_char(view.spinner_frame)),
+            crate::fit::truncate_to_width(
+                &format!("{} {label}", spinner_char(view.spinner_frame)),
+                inner.width as usize,
+            ),
             Style::default().fg(theme.emphasis).bold(),
         )),
-        Line::default(),
+        middle,
         Line::from(Span::styled(progress, Style::default().fg(theme.fg))),
     ];
     f.render_widget(
         Paragraph::new(lines).centered().wrap(Wrap { trim: true }),
         inner,
     );
+}
+
+/// How much of a copy is done, from 0 to 1: by bytes, or by files when
+/// there are no bytes to count. A file that grew since the scan cannot take
+/// it past 1.
+fn copy_fraction(done: crate::write::Copied, total: crate::write::Copied) -> f64 {
+    let (done, total) = if total.bytes > 0 {
+        (done.bytes, total.bytes)
+    } else {
+        (done.files, total.files)
+    };
+    if total == 0 {
+        0.0
+    } else {
+        (done as f64 / total as f64).min(1.0)
+    }
+}
+
+/// A bar filled to `fraction` with its percentage after it, `width` columns
+/// wide.
+fn progress_bar_line(fraction: f64, width: u16, theme: crate::theme::Theme) -> Line<'static> {
+    let percent = format!(" {:>3}%", (fraction * 100.0).floor() as u32);
+    let cells = (width as usize).saturating_sub(percent.len());
+    let filled = ((cells as f64) * fraction).round() as usize;
+    Line::from(vec![
+        Span::styled("█".repeat(filled), Style::default().fg(theme.accent)),
+        Span::styled("░".repeat(cells - filled), Style::default().fg(theme.muted)),
+        Span::styled(percent, Style::default().fg(theme.fg)),
+    ])
 }
 
 /// One footer row as a line `width` columns wide.
@@ -2012,6 +2064,77 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
     use std::path::PathBuf;
+
+    /// A running copy shows a bar filled by bytes, with files and bytes
+    /// counted under it, and the popup goes when the copy finishes.
+    #[test]
+    fn a_copy_shows_a_progress_bar_until_it_finishes() {
+        use crate::write::Copied;
+        let (width, height) = (100, 24);
+        let mut app = App::new(PathBuf::from("/left"), PathBuf::from("/right"));
+        let job = crate::copy::CopyJob {
+            relative_path: PathBuf::from("log"),
+            name: "log".to_string(),
+            source: PathBuf::from("/left/log"),
+            destination: PathBuf::from("/right/log"),
+            destination_root: PathBuf::from("/right"),
+            entries: Some(Vec::new()),
+            total: Copied {
+                files: 10,
+                bytes: 4 * 1024 * 1024,
+            },
+        };
+        app.begin_copy(&job);
+        app.apply_copy_progress(Copied {
+            files: 5,
+            bytes: 2 * 1024 * 1024,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let screen = |terminal: &Terminal<TestBackend>| -> String {
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        };
+        crate::view::prepare_frame(&mut app, Rect::new(0, 0, width, height));
+        terminal
+            .draw(|f| draw(f, &crate::view::assemble(&app)))
+            .unwrap();
+        let frame = screen(&terminal);
+        assert!(frame.contains("Copying 'log'"), "{frame}");
+        assert!(frame.contains("█░"), "{frame}");
+        assert!(frame.contains(" 50%"), "{frame}");
+        assert!(frame.contains("5 / 10 files · 2.0 MB / 4.0 MB"), "{frame}");
+        assert!(frame.contains("Quit, stopping the copy"), "{frame}");
+
+        app.apply_copy_finished(
+            std::path::Path::new("log"),
+            "log",
+            std::path::Path::new("/right/log"),
+            Ok(()),
+        );
+        terminal
+            .draw(|f| draw(f, &crate::view::assemble(&app)))
+            .unwrap();
+        assert!(!screen(&terminal).contains("Copying 'log'"));
+    }
+
+    #[test]
+    fn copy_progress_is_by_bytes_then_files_and_never_past_full() {
+        use crate::write::Copied;
+        let at = |files, bytes| Copied { files, bytes };
+        assert_eq!(copy_fraction(at(1, 25), at(4, 100)), 0.25);
+        assert_eq!(
+            copy_fraction(at(1, 0), at(4, 0)),
+            0.25,
+            "empty files count by file"
+        );
+        assert_eq!(copy_fraction(at(4, 150), at(4, 100)), 1.0, "a file grew");
+        assert_eq!(copy_fraction(at(0, 0), at(0, 0)), 0.0);
+    }
 
     #[test]
     fn directory_scan_shows_centered_progress_until_it_finishes() {

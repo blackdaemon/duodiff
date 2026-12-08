@@ -12,6 +12,7 @@ use std::time::Duration;
 
 pub mod app;
 pub mod commands;
+pub mod copy;
 pub mod diff;
 pub mod diff_tool;
 pub mod diff_view;
@@ -139,6 +140,15 @@ where
                 }
                 AppEvent::ScanProgress { generation, count } => {
                     app.apply_scan_progress(generation, count);
+                }
+                AppEvent::CopyProgress(done) => app.apply_copy_progress(done),
+                AppEvent::CopyFinished {
+                    relative_path,
+                    name,
+                    destination,
+                    result,
+                } => {
+                    app.apply_copy_finished(&relative_path, &name, &destination, result);
                 }
                 AppEvent::ScanFinished { generation, node } => {
                     app.apply_scan_result(generation, *node);

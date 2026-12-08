@@ -134,6 +134,8 @@ pub struct App {
     /// the pair is loaded or saved so drawing never touches the filesystem.
     file_pair_info: Pair<Option<FileInfo>>,
     scan: crate::scan::ScanState,
+    /// The confirmed copy running in the background, if any.
+    copy: crate::copy::CopyState,
     /// The Screen shown, and where Back leads from it.
     navigation: navigation::Navigation,
     file_diff: file_diff_session::FileDiffSession,
@@ -203,6 +205,7 @@ impl App {
             file_pair: None,
             file_pair_info: Pair::default(),
             scan: crate::scan::ScanState::default(),
+            copy: crate::copy::CopyState::default(),
             navigation: navigation::Navigation::starting_on(ViewMode::DirectoryTree),
             file_diff: file_diff_session::FileDiffSession::with_context(settings.diff_context),
             settings: crate::settings::SettingsState::new(settings, store, &overrides),
@@ -479,6 +482,74 @@ impl App {
             copied.parent().map(Path::to_path_buf).unwrap_or_default()
         };
         self.scan.request_directory(path);
+    }
+
+    /// The confirmed copy running in the background, if any.
+    pub(crate) fn copy(&self) -> &crate::copy::CopyState {
+        &self.copy
+    }
+
+    /// Start showing `job` as the running copy. File Diff closes first, as
+    /// the file it shows is about to change.
+    pub(crate) fn begin_copy(&mut self, job: &crate::copy::CopyJob) {
+        self.leave_file_diff();
+        self.copy.begin(job);
+    }
+
+    /// Take a progress report from the running copy.
+    pub(crate) fn apply_copy_progress(&mut self, done: crate::write::Copied) {
+        self.copy.progress(done);
+    }
+
+    /// Follow a finished copy: report it, and rescan where it landed, also
+    /// after a failure, which may have written part of it.
+    pub(crate) fn apply_copy_finished(
+        &mut self,
+        relative_path: &Path,
+        name: &str,
+        destination: &Path,
+        result: Result<(), String>,
+    ) {
+        self.copy.finish();
+        let copied_is_dir = std::fs::symlink_metadata(destination)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false);
+        self.request_subtree_rescan(relative_path, copied_is_dir);
+        match result {
+            Ok(()) => self.set_status(format!("Copied '{name}'"), false),
+            Err(error) => self.set_status(format!("Copy failed: {error}"), true),
+        }
+    }
+
+    /// The files (symlinks included) and bytes the scan listed at
+    /// `relative_path` on `side`, a directory's descendants included.
+    pub fn scanned_totals(&self, relative_path: &Path, side: Side) -> crate::write::Copied {
+        fn add(node: &AlignedNode, side: Side, total: &mut crate::write::Copied) {
+            let info = match side {
+                Side::Left => node.left.as_ref(),
+                Side::Right => node.right.as_ref(),
+            };
+            let Some(info) = info else {
+                return;
+            };
+            if info.is_dir {
+                for child in &node.children {
+                    add(child, side, total);
+                }
+            } else {
+                total.files += 1;
+                total.bytes += info.size;
+            }
+        }
+        let mut total = crate::write::Copied::default();
+        if let Some(node) = self
+            .directory_tree
+            .root_node()
+            .and_then(|root| find_node(root, relative_path))
+        {
+            add(node, side, &mut total);
+        }
+        total
     }
 
     /// Apply a finished background scan of the directory at `path`: graft

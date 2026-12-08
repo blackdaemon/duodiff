@@ -77,7 +77,16 @@ pub struct LoadingView {
 #[derive(Debug)]
 pub enum LoadingTask {
     FileDiff,
-    DirectoryTree { count: usize },
+    DirectoryTree {
+        count: usize,
+    },
+    /// A confirmed copy of `name`: what it has written out of what the scan
+    /// listed.
+    Copy {
+        name: String,
+        done: crate::write::Copied,
+        total: crate::write::Copied,
+    },
 }
 
 #[derive(Debug)]
@@ -535,6 +544,26 @@ pub fn assemble(app: &App) -> ScreenView<'_> {
 fn loading(app: &App) -> Option<LoadingView> {
     if app.confirm_modal().is_some() || app.palette_visible() {
         return None;
+    }
+    if let Some((name, done, total, seconds)) = app.copy().status() {
+        return Some(LoadingView {
+            task: LoadingTask::Copy {
+                name: name.to_string(),
+                done,
+                total,
+            },
+            seconds,
+            spinner_frame: app.scan().spinner_frame(),
+            // Quitting stops the copy part way, so the hint says so.
+            hint: app
+                .keymap()
+                .key_phrase(crate::commands::Command::Quit)
+                .map_or_else(
+                    || "Quitting stops the copy".to_string(),
+                    |key| format!("{key} Quit, stopping the copy"),
+                ),
+            theme: app.settings().theme(),
+        });
     }
     let (task, seconds, command, action) = match app.view_mode() {
         ViewMode::FileDiff if app.diff_loading().in_progress() => (
