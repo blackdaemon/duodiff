@@ -94,7 +94,7 @@ impl Commands {
             };
         }
         match direction.and_then(|direction| app.plan_copy(direction).ok()) {
-            Some(plan) => copy_planned(app, &plan),
+            Some(plan) => copy_planned(app, &plan, &self.tx),
             None => self.run_approved(app, action),
         }
     }
@@ -166,50 +166,44 @@ fn copied(name: &str) -> Outcome {
     }
 }
 
-/// Run a copy the user confirmed, exactly as planned: the plan already holds
-/// every precondition, so nothing here checks one again (ADR-0003).
-fn copy_planned(app: &mut App, plan: &app::CopyPlan) -> Outcome {
+/// Start a copy the user confirmed, exactly as planned: the plan already
+/// holds every precondition, so nothing here checks one again (ADR-0003).
+///
+/// An entry is copied in the background, with its progress on screen; the
+/// event loop reports the result and rescans where it landed
+/// ([`App::apply_copy_finished`]).
+fn copy_planned(
+    app: &mut App,
+    plan: &app::CopyPlan,
+    tx: &tokio::sync::mpsc::Sender<crate::event::AppEvent>,
+) -> Outcome {
     let app::CopyTarget::Entry {
         relative_path,
-        source_name: name,
-        source: src,
-        destination: dst,
-        destination_root: dst_root,
+        source_name,
+        source,
+        destination,
+        destination_root,
         ..
     } = &plan.target
     else {
         return copy_within_file_pair(app, plan.direction);
     };
-    let (relative_path, name, src, dst, dst_root) = (
-        relative_path.clone(),
-        name.clone(),
-        src.clone(),
-        dst.clone(),
-        dst_root.clone(),
-    );
-
-    // Directory copies walk the scan model, not the filesystem, so excluded
-    // entries (`.git`, …) and files that appeared after the scan are never
-    // copied implicitly (Issue #235).
-    let res = match app.scanned_subtree_entries(&relative_path, plan.direction.source()) {
-        Some(entries) => crate::write::copy_scanned_subtree(&src, &dst, &dst_root, &entries),
-        None => crate::write::copy_entry_checked(&src, &dst, &dst_root),
+    let side = plan.direction.source();
+    let job = crate::copy::CopyJob {
+        relative_path: relative_path.clone(),
+        name: source_name.clone(),
+        source: source.clone(),
+        destination: destination.clone(),
+        destination_root: destination_root.clone(),
+        // Directory copies walk the scan model, not the filesystem, so
+        // excluded entries (`.git`, …) and files that appeared after the scan
+        // are never copied implicitly (Issue #235).
+        entries: app.scanned_subtree_entries(relative_path, side),
+        total: app.scanned_totals(relative_path, side),
     };
-
-    match res {
-        Ok(()) => {
-            app.leave_file_diff();
-            let copied_is_dir = std::fs::symlink_metadata(&dst)
-                .map(|m| {
-                    let ft = m.file_type();
-                    ft.is_dir() && !ft.is_symlink()
-                })
-                .unwrap_or(false);
-            app.request_subtree_rescan(&relative_path, copied_is_dir);
-            copied(&name)
-        }
-        Err(e) => copy_failed(e),
-    }
+    app.begin_copy(&job);
+    crate::copy::start(job, tx.clone());
+    Outcome::Completed
 }
 
 /// Replace one side of a file pair with the other and reload the pair in the
