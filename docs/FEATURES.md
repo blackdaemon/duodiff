@@ -84,6 +84,10 @@ editable from the Config screen; `--exclude` adds session-only rules.
 
 ## Screens and chrome
 
+- **Open** — started without two paths, `duodiff` asks for them: a Left and
+  a Right field, both starting on the current directory (Left on the one path
+  given), with `Tab` completion. A pair that cannot be compared — such as the
+  same directory in both fields — stays on the screen with the reason.
 - **Config** (`C`) — a flat settings screen that detects installed diff tools
   and persists every change immediately.
 - **Command Palette** (`;`, `Ctrl+p`, right-click) — one searchable command

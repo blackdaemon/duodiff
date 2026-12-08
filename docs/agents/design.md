@@ -31,7 +31,9 @@ the tool is fast, fluid, or effortless. Report what it did.
 
 Use the terms the user sees on screen:
 
-- **Directory Tree**, **File Diff**, **Config**, **Help** are the four screens.
+- **Directory Tree**, **File Diff**, **Config**, **Help** are the four screens
+  of a session. **Open** comes before a session, when the command line named
+  fewer than two paths.
   One name each — not "Config menu" and "Configuration" for the same screen.
 - **Left pane** and **right pane**, never "pane 1" outside the `[1]`/`[2]` key
   hints.
