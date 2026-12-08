@@ -545,7 +545,7 @@ fn loading(app: &App) -> Option<LoadingView> {
     if app.confirm_modal().is_some() || app.palette_visible() {
         return None;
     }
-    if let Some((name, done, total, seconds)) = app.copy().status() {
+    if let Some((name, done, total, seconds)) = app.copy().popup() {
         return Some(LoadingView {
             task: LoadingTask::Copy {
                 name: name.to_string(),

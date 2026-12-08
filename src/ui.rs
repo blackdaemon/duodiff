@@ -2065,8 +2065,9 @@ mod tests {
     use ratatui::Terminal;
     use std::path::PathBuf;
 
-    /// A running copy shows a bar filled by bytes, with files and bytes
-    /// counted under it, and the popup goes when the copy finishes.
+    /// A copy that runs past a moment shows a bar filled by bytes, with files
+    /// and bytes counted under it, and the popup goes when the copy finishes.
+    /// A quick copy shows no popup at all.
     #[test]
     fn a_copy_shows_a_progress_bar_until_it_finishes() {
         use crate::write::Copied;
@@ -2100,6 +2101,16 @@ mod tests {
                 .collect()
         };
         crate::view::prepare_frame(&mut app, Rect::new(0, 0, width, height));
+        terminal
+            .draw(|f| draw(f, &crate::view::assemble(&app)))
+            .unwrap();
+        assert!(
+            !screen(&terminal).contains("Copying 'log'"),
+            "a copy that just started shows no popup yet"
+        );
+
+        app.copy_mut()
+            .started_ago(std::time::Duration::from_millis(300));
         terminal
             .draw(|f| draw(f, &crate::view::assemble(&app)))
             .unwrap();

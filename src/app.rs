@@ -489,6 +489,11 @@ impl App {
         &self.copy
     }
 
+    #[cfg(test)]
+    pub(crate) fn copy_mut(&mut self) -> &mut crate::copy::CopyState {
+        &mut self.copy
+    }
+
     /// Start showing `job` as the running copy. File Diff closes first, as
     /// the file it shows is about to change.
     pub(crate) fn begin_copy(&mut self, job: &crate::copy::CopyJob) {
