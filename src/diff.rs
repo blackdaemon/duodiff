@@ -1198,6 +1198,83 @@ pub fn replace_subtree(root: &mut AlignedNode, path: &Path, new_node: AlignedNod
     false
 }
 
+/// Read a file pair again after one of its sides was written, and return
+/// `node` with both sides' size, modification time, and state as a scan would
+/// find them now. Graft the result with [`replace_subtree`].
+///
+/// `None` when `node` is not a file on both sides, before or after: a side
+/// that was missing, became a directory, or cannot be read changes the
+/// entry's shape, which only a scan of its directory can settle.
+pub fn refresh_file_pair(
+    left_root: &Path,
+    right_root: &Path,
+    node: &AlignedNode,
+    precise_mode: bool,
+) -> Option<AlignedNode> {
+    let was_file = |info: &Option<FileInfo>| info.as_ref().is_some_and(|f| !f.is_dir);
+    if !was_file(&node.left) || !was_file(&node.right) {
+        return None;
+    }
+    let left_rel = node.left_relative_path()?;
+    let right_rel = node.right_relative_path()?;
+    let left = file_info_at(&left_root.join(left_rel)).filter(|f| !f.is_dir)?;
+    let right = file_info_at(&right_root.join(right_rel)).filter(|f| !f.is_dir)?;
+    let state = refreshed_file_state(
+        &left_root.join(left_rel),
+        &right_root.join(right_rel),
+        &left,
+        &right,
+        precise_mode,
+    );
+    Some(AlignedNode {
+        left: Some(left),
+        right: Some(right),
+        state,
+        ..node.clone()
+    })
+}
+
+/// The state of a file pair read again after a save: a size mismatch differs
+/// outright; precise mode then compares content, and fast mode trusts equal
+/// modification times. The scan classifies a pair by the same rules.
+fn refreshed_file_state(
+    left_path: &Path,
+    right_path: &Path,
+    left: &FileInfo,
+    right: &FileInfo,
+    precise_mode: bool,
+) -> DiffState {
+    if left.size != right.size {
+        different_by_mtime(left.modified, right.modified)
+    } else if precise_mode {
+        match (
+            compute_file_sha256(left_path),
+            compute_file_sha256(right_path),
+        ) {
+            (Ok(left_hash), Ok(right_hash)) if left_hash == right_hash => DiffState::Identical,
+            (Ok(_), Ok(_)) => different_by_mtime(left.modified, right.modified),
+            _ => DiffState::Unverified(UnverifiedReason::HashFailed),
+        }
+    } else if left.modified == right.modified {
+        DiffState::Identical
+    } else {
+        DiffState::Unverified(UnverifiedReason::NotCompared)
+    }
+}
+
+/// [`FileInfo`] for the entry at `path`, read the way the scan reads a
+/// directory entry: a symlink is described by the link itself and never
+/// counts as a directory.
+fn file_info_at(path: &Path) -> Option<FileInfo> {
+    // Not following the link, `is_dir` is false for a symlink to a directory.
+    let meta = fs::symlink_metadata(path).ok()?;
+    Some(FileInfo {
+        size: meta.len(),
+        modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        is_dir: meta.is_dir(),
+    })
+}
+
 /// Test-only convenience for scans that intentionally apply one exclusion
 /// matcher to both roots. Production scans go through [`align_directories`].
 #[cfg(test)]

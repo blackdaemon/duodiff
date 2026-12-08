@@ -56,6 +56,12 @@ impl ScanState {
         self.in_progress
     }
 
+    /// No scan is running or waiting to start, so nothing will replace the
+    /// tree with one listed before a change the caller makes now.
+    pub(crate) fn is_idle(&self) -> bool {
+        !self.in_progress && self.queued.is_none()
+    }
+
     pub(crate) fn elapsed_seconds(&self) -> u64 {
         self.started.map_or(0, |start| start.elapsed().as_secs())
     }

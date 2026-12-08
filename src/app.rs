@@ -1344,23 +1344,61 @@ impl App {
 
     /// Write every dirty side, all-or-nothing; see
     /// [`FileDiffSession::save`](file_diff_session::FileDiffSession::save).
+    /// A Directory Tree row's entry follows the save; see
+    /// [`App::follow_saved_entry`].
     pub fn save_staged(&mut self) -> Result<StagedSave, std::io::Error> {
         if !self.diff().is_dirty() {
             return Ok(StagedSave::Written);
         }
-        let Some(sources) = self.compared_pair().map(|pair| pair.sources()) else {
+        let Some(pair) = self.compared_pair() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "no file selected",
             ));
+        };
+        let sources = pair.sources();
+        let saved_row = match pair {
+            compared_pair::ComparedPair::Row { row, .. } => Some(row.relative_path.clone()),
+            compared_pair::ComparedPair::Files { .. } => None,
         };
         let saved = self.file_diff.save(&sources)?;
         if saved == StagedSave::Written {
             if let Some(pair) = &self.file_pair {
                 self.file_pair_info = pair.as_ref().map(crate::target::FileSide::info);
             }
+            if let Some(path) = saved_row {
+                self.follow_saved_entry(&path);
+            }
         }
         Ok(saved)
+    }
+
+    /// Bring the Directory Tree entry at `relative_path`, a file pair just
+    /// saved, up to date with disk. A save changes that pair alone, so its two
+    /// files are read again in place, and the directories above it take the
+    /// new state, rather than the whole tree being scanned.
+    ///
+    /// When the save changed what the entry is (it created a missing side), or
+    /// a scan already under way listed the entry before the save, this falls
+    /// back to a scan of the entry's directory, as a copy asks for.
+    fn follow_saved_entry(&mut self, relative_path: &Path) {
+        let refreshed = if self.scan.is_idle() {
+            let roots = self.roots.as_ref().map(|root| root.path.as_path());
+            let precise = self.settings.scan_mode().is_precise();
+            self.directory_tree
+                .root_node()
+                .and_then(|root| find_node(root, relative_path))
+                .and_then(|node| {
+                    crate::diff::refresh_file_pair(roots.left, roots.right, node, precise)
+                })
+        } else {
+            None
+        };
+        let grafted =
+            refreshed.is_some_and(|node| self.directory_tree.graft_subtree(relative_path, node));
+        if !grafted {
+            self.request_subtree_rescan(relative_path, false);
+        }
     }
 
     /// Throw away staged edits without touching disk.
@@ -3208,6 +3246,123 @@ mod tests {
             .children
             .iter()
             .any(|c| c.name == "nested"));
+    }
+
+    /// A precise-mode session on a scanned tree of `left` and `right`, with
+    /// the row at `relative_path` open in File Diff and its first hunk staged
+    /// from left to right, ready to save.
+    fn stage_row_left_to_right(left: &Path, right: &Path, relative_path: &str) -> App {
+        let mut app = App::seeded(left.to_path_buf(), right.to_path_buf());
+        let root = crate::diff::align_directories_with_shared_matcher(
+            left,
+            right,
+            Path::new(""),
+            true,
+            &IgnoreMatcher::default(),
+        )
+        .unwrap();
+        app.set_root_node(root);
+        let idx = app
+            .directory_tree()
+            .rows()
+            .iter()
+            .position(|row| row.relative_path == Path::new(relative_path))
+            .expect("the row is listed");
+        app.directory_tree_mut().set_selected_idx(idx);
+        app.set_view_mode(ViewMode::FileDiff);
+        app.diff_mut().set_show_full(true);
+        app.refresh_file_diff().expect("diff should load");
+        assert!(app
+            .stage_hunk_at_cursor(crate::diff_view::staging::HunkCopyDirection::LeftToRight)
+            .expect("hunk copy should stage"));
+        app
+    }
+
+    /// A save changes one file pair, so only that entry is read again: no
+    /// scan of the tree, and the directories above it take the new state.
+    #[test]
+    fn test_saving_a_pair_updates_its_entry_without_a_scan() {
+        use crate::diff::DiffState;
+        use std::fs::{create_dir_all, write};
+
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        create_dir_all(left.path().join("nested")).unwrap();
+        create_dir_all(right.path().join("nested")).unwrap();
+        write(left.path().join("nested/a.txt"), "same\n").unwrap();
+        write(right.path().join("nested/a.txt"), "different\n").unwrap();
+        let mut app = stage_row_left_to_right(left.path(), right.path(), "nested/a.txt");
+        let state_of = |app: &App, path: &str| {
+            app.directory_tree()
+                .rows()
+                .iter()
+                .find(|row| row.relative_path == Path::new(path))
+                .map(|row| (row.state, row.right.clone()))
+                .expect("the row is listed")
+        };
+        assert_ne!(state_of(&app, "nested").0, DiffState::Identical);
+
+        assert_eq!(app.save_staged().unwrap(), StagedSave::Written);
+
+        assert_eq!(app.take_pending(), (None, None), "no scan is asked for");
+        let (state, right_info) = state_of(&app, "nested/a.txt");
+        assert_eq!(state, DiffState::Identical);
+        let on_disk = std::fs::metadata(right.path().join("nested/a.txt")).unwrap();
+        let right_info = right_info.expect("the right side is listed");
+        assert_eq!(right_info.size, on_disk.len());
+        assert_eq!(right_info.modified, on_disk.modified().unwrap());
+        assert_eq!(state_of(&app, "nested").0, DiffState::Identical);
+        assert_eq!(
+            app.directory_tree().root_node().unwrap().state,
+            DiffState::Identical
+        );
+    }
+
+    /// A save that creates the missing side changes what the entry is, which
+    /// a scan of its directory settles, as after a copy.
+    #[test]
+    fn test_saving_onto_a_missing_side_scans_its_directory() {
+        use std::fs::{create_dir_all, write};
+
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        create_dir_all(left.path().join("nested")).unwrap();
+        create_dir_all(right.path().join("nested")).unwrap();
+        write(left.path().join("nested/new.txt"), "only-left\n").unwrap();
+        let mut app = stage_row_left_to_right(left.path(), right.path(), "nested/new.txt");
+
+        assert_eq!(app.save_staged().unwrap(), StagedSave::Written);
+
+        assert_eq!(
+            finish_subtree_scan(&mut app, left.path(), right.path()),
+            PathBuf::from("nested")
+        );
+        assert!(app
+            .directory_tree()
+            .rows()
+            .iter()
+            .any(|row| row.relative_path == *"nested/new.txt"
+                && row.left.is_some()
+                && row.right.is_some()));
+    }
+
+    /// A scan already running listed the entry before the save, so its
+    /// result would undo an update made in place: the whole tree is scanned
+    /// again, as before.
+    #[test]
+    fn test_saving_during_a_scan_scans_the_tree_again() {
+        use std::fs::write;
+
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        write(left.path().join("a.txt"), "same\n").unwrap();
+        write(right.path().join("a.txt"), "different\n").unwrap();
+        let mut app = stage_row_left_to_right(left.path(), right.path(), "a.txt");
+        app.scan_mut().begin();
+
+        assert_eq!(app.save_staged().unwrap(), StagedSave::Written);
+
+        assert_eq!(app.take_pending(), (Some(crate::scan::ScanJob::Full), None));
     }
 
     #[test]
