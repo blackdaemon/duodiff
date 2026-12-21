@@ -499,6 +499,22 @@ impl DirectoryTreeState {
         self.adjust_scroll(self.visible_height);
     }
 
+    /// Read the directory at `path` again on `side`, at `relative_path`
+    /// under `root`, after an entry was created in it; see
+    /// [`crate::diff::reread_directory_info`]. The rows are relisted by the
+    /// graft that follows.
+    pub(crate) fn reread_directory_info(
+        &mut self,
+        path: &Path,
+        side: crate::side::Side,
+        root: &Path,
+        relative_path: &Path,
+    ) -> bool {
+        self.root_node.as_mut().is_some_and(|tree| {
+            crate::diff::reread_directory_info(tree, path, side, root, relative_path)
+        })
+    }
+
     /// Expand the selected directory.
     pub(crate) fn expand_selected(&mut self) {
         self.set_selected_expanded(true);

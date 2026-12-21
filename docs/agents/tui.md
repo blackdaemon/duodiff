@@ -11,7 +11,7 @@ Use `App` and `ViewMode` in `src/app.rs`, `DirectoryTreeState` and `FlatRow` in 
 - **Flat-row render**: Draw from `app.directory_tree().rows()`, which each tree change relists once; walking the tree on every frame becomes O(N²).
 - **Diff-once**: Populate file-diff rows when entering `FileDiff`; keep file reads and diffing out of the draw loop. `view::diff` lends the painter only the rows the panes show, through `FileDiffState::window`; lending all of them makes every frame as slow as the file is long.
 - **Focus green**: The focused pane border — left, right, or the inline File Diff panel — follows `focus_left_pane`, `focus_right_pane`, `focus_inline_panel`, and `cycle_tree_focus`. The panel's focus is derived (`App::inline_panel_focused`: it asked, and it is shown), never reset from frame preparation.
-- **Modal capture**: While `confirm_modal().is_some()`, route all keyboard and mouse input to the modal; rescan after a confirmed copy.
+- **Modal capture**: While `confirm_modal().is_some()`, route all keyboard and mouse input to the modal; after a confirmed copy (announced with `App::expect_copy`), update the copied entry in place without reading its content again — a file on both sides, a folder on its destination side only (`App::request_subtree_rescan`) — or rescan its directory when that cannot settle it.
 
 ## Architecture decisions
 
