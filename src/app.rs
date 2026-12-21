@@ -533,8 +533,9 @@ impl App {
         self.copy.progress(done);
     }
 
-    /// Follow a finished copy: report it, and rescan where it landed, also
-    /// after a failure, which may have written part of it.
+    /// Follow a finished copy: report it, and have the tree follow where it
+    /// landed. A failure may have written part of it, which only a scan of
+    /// that directory finds.
     pub(crate) fn apply_copy_finished(
         &mut self,
         relative_path: &Path,
@@ -546,10 +547,20 @@ impl App {
         let copied_is_dir = std::fs::symlink_metadata(destination)
             .map(|m| m.file_type().is_dir())
             .unwrap_or(false);
-        self.request_subtree_rescan(relative_path, copied_is_dir);
         match result {
-            Ok(()) => self.set_status(format!("Copied '{name}'"), false),
-            Err(error) => self.set_status(format!("Copy failed: {error}"), true),
+            Ok(()) => {
+                self.request_subtree_rescan(relative_path, copied_is_dir);
+                self.set_status(format!("Copied '{name}'"), false);
+            }
+            Err(error) => {
+                let landed = if copied_is_dir {
+                    relative_path
+                } else {
+                    relative_path.parent().unwrap_or(Path::new(""))
+                };
+                self.scan.request_directory(landed.to_path_buf());
+                self.set_status(format!("Copy failed: {error}"), true);
+            }
         }
     }
 
@@ -4307,6 +4318,25 @@ mod tests {
             (Some(crate::scan::ScanJob::Full), None),
             "it starts afterwards"
         );
+    }
+
+    /// A failed copy may have written part of its entry, so the directory it
+    /// landed in is scanned, and the failure reported.
+    #[test]
+    fn a_failed_copy_scans_where_it_landed() {
+        let mut app = App::new(PathBuf::from("/left"), PathBuf::from("/right"));
+        app.apply_copy_finished(
+            Path::new("dir/a.txt"),
+            "a.txt",
+            Path::new("/right/dir/a.txt"),
+            Err("disk full".to_string()),
+        );
+
+        assert_eq!(
+            app.take_pending(),
+            (Some(crate::scan::ScanJob::Directory("dir".into())), None)
+        );
+        assert_eq!(app.status_toast(), Some(("Copy failed: disk full", true)));
     }
 
     /// A copy at the root changes the root directory, so the whole tree is
