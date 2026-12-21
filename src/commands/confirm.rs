@@ -238,6 +238,7 @@ fn copy_planned(app: &mut App, plan: &app::CopyPlan) -> Outcome {
         dst_root.clone(),
     );
 
+    app.expect_copy(&relative_path, plan.direction.source().other());
     // Directory copies walk the scan model, not the filesystem, so excluded
     // entries (`.git`, …) and files that appeared after the scan are never
     // copied implicitly (Issue #235).

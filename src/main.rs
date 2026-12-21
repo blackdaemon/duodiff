@@ -1126,6 +1126,50 @@ mod tests {
         assert_eq!(app.scan().generation(), 0, "no scan ran");
     }
 
+    /// A copied folder is read in place on the side it landed on, with no
+    /// scan of either side.
+    #[tokio::test]
+    async fn a_copied_folder_updates_its_rows_without_a_scan() {
+        use std::fs::{create_dir_all, write};
+
+        let left = tempdir().unwrap();
+        let right = tempdir().unwrap();
+        create_dir_all(left.path().join("dir/sub")).unwrap();
+        write(left.path().join("dir/sub/b.txt"), "only left").unwrap();
+        let root = crate::diff::align_directories_with_shared_matcher(
+            left.path(),
+            right.path(),
+            std::path::Path::new(""),
+            false,
+            &crate::ignore::IgnoreMatcher::default(),
+        )
+        .unwrap();
+        let mut app = App::new(left.path().to_path_buf(), right.path().to_path_buf());
+        app.set_root_node(root);
+        let row = app
+            .directory_tree()
+            .rows()
+            .iter()
+            .position(|row| row.relative_path == std::path::Path::new("dir"))
+            .expect("the folder is listed");
+        app.directory_tree_mut().set_selected_idx(row);
+
+        AppHarness::new(&mut app)
+            .key('R')
+            .wait_ms(50)
+            .key('y')
+            .wait_ms(300)
+            .key('q')
+            .run()
+            .await;
+
+        assert!(right.path().join("dir/sub/b.txt").exists());
+        let copied = app.directory_tree().root_node().unwrap().children[0].clone();
+        let file = &copied.children[0].children[0];
+        assert!(file.left.is_some() && file.right.is_some());
+        assert_eq!(app.scan().generation(), 0, "no scan ran");
+    }
+
     #[tokio::test]
     async fn test_run_app_keyboard_swap_directories() {
         let mut app = App::new(PathBuf::from("left"), PathBuf::from("right"));

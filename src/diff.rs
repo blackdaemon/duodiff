@@ -981,6 +981,11 @@ pub const MAX_REFRESH_COMPARE_BYTES: u64 = 1024 * 1024;
 /// the name of the side that was there, in `parent`'s directory on its own
 /// side, and `node` becomes a pair.
 ///
+/// `copied` says duodiff just copied one side over the other, so equal sizes
+/// mean equal content without reading either file again: precise mode marks
+/// the pair identical, and fast mode trusts the modified times as a scan
+/// does. Not for a symlink, whose content a scan compares through the link.
+///
 /// `None` when that is not enough to know what a scan would list: a side
 /// that was or became a directory or cannot be read, a side still missing,
 /// a parent directory missing on the created side, or a case clash (`node`
@@ -995,24 +1000,30 @@ pub fn refresh_file_pair(
     parent: &AlignedNode,
     node: &AlignedNode,
     precise_mode: bool,
+    copied: bool,
 ) -> Option<AlignedNode> {
     if node.has_case_conflict || node.is_ambiguous_case_collision || !node.children.is_empty() {
         return None;
     }
     let left_rel = written_file_path(parent, node, Side::Left)?;
     let right_rel = written_file_path(parent, node, Side::Right)?;
-    let left = file_info_at(&left_root.join(&left_rel)).filter(|f| !f.is_dir)?;
-    let right = file_info_at(&right_root.join(&right_rel)).filter(|f| !f.is_dir)?;
-    if precise_mode && left.size == right.size && left.size > MAX_REFRESH_COMPARE_BYTES {
-        return None;
-    }
-    let state = refreshed_file_state(
-        &left_root.join(&left_rel),
-        &right_root.join(&right_rel),
-        &left,
-        &right,
-        precise_mode,
-    );
+    let (left, left_is_link) = entry_at(&left_root.join(&left_rel)).filter(|(f, _)| !f.is_dir)?;
+    let (right, right_is_link) =
+        entry_at(&right_root.join(&right_rel)).filter(|(f, _)| !f.is_dir)?;
+    let state = if copied && !left_is_link && !right_is_link {
+        copied_file_state(&left, &right, precise_mode)
+    } else {
+        if precise_mode && left.size == right.size && left.size > MAX_REFRESH_COMPARE_BYTES {
+            return None;
+        }
+        refreshed_file_state(
+            &left_root.join(&left_rel),
+            &right_root.join(&right_rel),
+            &left,
+            &right,
+            precise_mode,
+        )
+    };
     let name_of = |rel: &Path| rel.file_name().map(|n| n.to_string_lossy().into_owned());
     Some(AlignedNode {
         left_name: node.left_name.clone().or_else(|| name_of(&left_rel)),
@@ -1026,18 +1037,169 @@ pub fn refresh_file_pair(
     })
 }
 
-/// Where `node`'s file on `side` is, relative to that side's root: where it
-/// was listed, or, for a side that was missing, the other side's name in
-/// `parent`'s directory on `side`. `None` for a side listed as a directory,
-/// and for a missing side whose name would be ambiguous or whose directory
-/// is not there.
+/// The state of a file pair one side of which duodiff just copied over the
+/// other: equal sizes are equal content, which precise mode would find by
+/// reading both, and fast mode judges by the modified times as a scan does.
+/// Different sizes mean a side changed since, as a scan would find.
+fn copied_file_state(left: &FileInfo, right: &FileInfo, precise_mode: bool) -> DiffState {
+    if left.size != right.size {
+        different_by_mtime(left.modified, right.modified)
+    } else if precise_mode || left.modified == right.modified {
+        DiffState::Identical
+    } else {
+        DiffState::Unverified(UnverifiedReason::NotCompared)
+    }
+}
+
+/// What [`refresh_copied_directory`] read: the copied directory's node as a
+/// scan would list it now, and each entry the copy created on the
+/// destination side (relative to its root, and whether it is a directory),
+/// for the caller to check against that side's exclusion rules.
+#[derive(Debug)]
+pub struct CopiedDirectory {
+    pub node: AlignedNode,
+    pub created: Vec<(PathBuf, bool)>,
+}
+
+/// Read a directory entry again after duodiff copied it onto `destination`,
+/// and return `node` as a scan would list it now, reading only the
+/// destination side: the copy wrote exactly the entries the scan listed on
+/// the other side, with their content, and left the destination's other
+/// entries in place. Each copied entry's destination side is read for its
+/// size and time; the source side stays as listed. `parent` is the node
+/// holding `node`.
+///
+/// `None` when a scan has to settle it: the reading is past `deadline` (a
+/// slow destination, where a background scan keeps the screen drawing), a
+/// copied entry is missing, has another kind or size than its source, is a
+/// symlink, or is a `.gitignore` or `.duodiffignore` (which can hide
+/// entries), a case clash, or a created name differing only by case from a
+/// sibling's.
+pub fn refresh_copied_directory(
+    destination_root: &Path,
+    parent: &AlignedNode,
+    node: &AlignedNode,
+    destination: Side,
+    precise_mode: bool,
+    deadline: std::time::Instant,
+) -> Option<CopiedDirectory> {
+    if side_info(node, destination.other()).is_none_or(|f| !f.is_dir) {
+        return None;
+    }
+    let mut created = Vec::new();
+    let node = refresh_copied_entry(
+        destination_root,
+        parent,
+        node,
+        destination,
+        precise_mode,
+        deadline,
+        &mut created,
+    )?;
+    Some(CopiedDirectory { node, created })
+}
+
+fn refresh_copied_entry(
+    destination_root: &Path,
+    parent: &AlignedNode,
+    node: &AlignedNode,
+    destination: Side,
+    precise_mode: bool,
+    deadline: std::time::Instant,
+    created: &mut Vec<(PathBuf, bool)>,
+) -> Option<AlignedNode> {
+    if std::time::Instant::now() > deadline
+        || node.has_case_conflict
+        || node.is_ambiguous_case_collision
+    {
+        return None;
+    }
+    let Some(source) = side_info(node, destination.other()) else {
+        // Only on the destination: the copy left it as it was.
+        return Some(node.clone());
+    };
+    let relative = written_entry_path(parent, node, destination)?;
+    let name = relative.file_name()?.to_string_lossy().into_owned();
+    if name == ".gitignore" || name == ".duodiffignore" {
+        return None;
+    }
+    let (info, is_link) = entry_at(&destination_root.join(&relative))?;
+    if is_link || info.is_dir != source.is_dir || (!info.is_dir && info.size != source.size) {
+        return None;
+    }
+    let mut out = node.clone();
+    if side_info(node, destination).is_none() {
+        created.push((relative.clone(), info.is_dir));
+    }
+    match destination {
+        Side::Left => {
+            out.left_name.get_or_insert(name);
+            out.left_relative_path = Some(relative);
+            out.left = Some(info);
+        }
+        Side::Right => {
+            out.right_name.get_or_insert(name);
+            out.right_relative_path = Some(relative);
+            out.right = Some(info);
+        }
+    }
+    if out.children.is_empty() {
+        if let (Some(left), Some(right)) = (&out.left, &out.right) {
+            if !left.is_dir {
+                out.state = copied_file_state(left, right, precise_mode);
+            }
+        }
+    }
+    if side_info(&out, destination).is_some_and(|f| f.is_dir) {
+        // A scan opens a directory present on both sides.
+        out.expanded_by_default = true;
+        let children = out
+            .children
+            .iter()
+            .map(|child| {
+                refresh_copied_entry(
+                    destination_root,
+                    &out,
+                    child,
+                    destination,
+                    precise_mode,
+                    deadline,
+                    created,
+                )
+            })
+            .collect::<Option<Vec<_>>>()?;
+        out.children = children;
+        recompute_folder_state_from_children(&mut out);
+    }
+    Some(out)
+}
+
+fn side_info(node: &AlignedNode, side: Side) -> Option<&FileInfo> {
+    match side {
+        Side::Left => node.left.as_ref(),
+        Side::Right => node.right.as_ref(),
+    }
+}
+
+/// Where `node`'s file on `side` is, relative to that side's root; see
+/// [`written_entry_path`]. `None` for a side listed as a directory.
 fn written_file_path(parent: &AlignedNode, node: &AlignedNode, side: Side) -> Option<PathBuf> {
+    if side_info(node, side).is_some_and(|f| f.is_dir) {
+        return None;
+    }
+    written_entry_path(parent, node, side)
+}
+
+/// Where `node`'s entry on `side` is, relative to that side's root: where it
+/// was listed, or, for a side that was missing, the other side's name in
+/// `parent`'s directory on `side`. `None` for a missing side whose name
+/// would be ambiguous or whose directory is not there.
+fn written_entry_path(parent: &AlignedNode, node: &AlignedNode, side: Side) -> Option<PathBuf> {
     let (info, other_name) = match side {
         Side::Left => (&node.left, node.right_name.as_deref()),
         Side::Right => (&node.right, node.left_name.as_deref()),
     };
     match info {
-        Some(info) if info.is_dir => None,
         Some(_) => match side {
             Side::Left => node.left_relative_path(),
             Side::Right => node.right_relative_path(),
@@ -1144,6 +1306,17 @@ fn refreshed_file_state(
     } else {
         DiffState::Unverified(UnverifiedReason::NotCompared)
     }
+}
+
+/// [`file_info_at`], and whether the entry is a symlink, from one read.
+fn entry_at(path: &Path) -> Option<(FileInfo, bool)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let info = FileInfo {
+        size: meta.len(),
+        modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        is_dir: meta.is_dir(),
+    };
+    Some((info, meta.file_type().is_symlink()))
 }
 
 /// [`FileInfo`] for the entry at `path`, read the way the scan reads a
@@ -1354,6 +1527,35 @@ mod tests {
             compute_file_sha256(&path).unwrap(),
             "c180c1416fc1876d75ef325daf343193268f42d689c3a0bbc69ab02736043941"
         );
+    }
+
+    /// Reading a copied directory stops at its deadline, for a scan to
+    /// settle it instead of freezing the screen on a slow destination.
+    #[test]
+    fn reading_a_copied_directory_past_its_deadline_gives_up() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::create_dir(left.path().join("dir")).unwrap();
+        fs::write(left.path().join("dir/a.txt"), "a").unwrap();
+        fs::create_dir(right.path().join("dir")).unwrap();
+        fs::write(right.path().join("dir/a.txt"), "a").unwrap();
+        let root = align_directories_with_shared_matcher(
+            left.path(),
+            right.path(),
+            Path::new(""),
+            true,
+            &crate::ignore::IgnoreMatcher::default(),
+        )
+        .unwrap();
+        let node = &root.children[0];
+        let read = |deadline| {
+            refresh_copied_directory(right.path(), &root, node, Side::Right, true, deadline)
+        };
+
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        assert!(read(past).is_none());
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(read(later).map(|copied| copied.node).as_ref(), Some(node));
     }
 
     /// Unreadable files must not collapse to Identical via empty default hashes.
