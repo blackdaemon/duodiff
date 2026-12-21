@@ -16,9 +16,13 @@ use std::path::{Path, PathBuf};
 /// What the inline File Diff panel shows for the selected Directory Tree row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InlineFileDiffState<'a> {
-    /// No panel: disabled, a directory row, nothing selected, or a different
-    /// screen.
+    /// No panel: disabled, a different screen, or the session not yet open
+    /// on the selected file.
     Hidden,
+    /// The panel stays up, with nothing to diff: the selected row is a
+    /// directory, or nothing is selected. Kept on screen so moving through
+    /// the tree does not make the panel flicker in and out.
+    NoFile,
     Loading,
     /// The selected file could not be opened in the built-in diff.
     Unsupported(&'a str),
@@ -182,8 +186,10 @@ impl InlineFileDiffPanel {
         if !self.enabled || !facts.on_tree {
             return InlineFileDiffState::Hidden;
         }
+        // A directory row, or none, keeps the panel up with nothing to diff,
+        // so the tree does not jump as the selection passes through folders.
         let Some(row) = facts.selected.filter(|row| !row.is_dir) else {
-            return InlineFileDiffState::Hidden;
+            return InlineFileDiffState::NoFile;
         };
         if let Some(message) = self.error_for(row.path) {
             return InlineFileDiffState::Unsupported(message);
@@ -487,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn state_hides_another_rows_diff_and_directories() {
+    fn state_hides_another_rows_diff_and_stays_up_on_directories() {
         let panel = enabled();
         assert_eq!(
             panel.state(&on_tree(file("b"), Some("a"))),
@@ -495,7 +501,8 @@ mod tests {
         );
         assert_eq!(
             panel.state(&on_tree(dir("d"), Some("a"))),
-            InlineFileDiffState::Hidden
+            InlineFileDiffState::NoFile,
+            "a directory row keeps the panel up, with nothing to diff"
         );
         assert_eq!(
             InlineFileDiffPanel::default().state(&on_tree(file("a"), Some("a"))),
