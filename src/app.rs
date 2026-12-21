@@ -299,7 +299,7 @@ impl App {
             .navigation
             .is_above(ViewMode::FileDiff, ViewMode::DirectoryTree)
         {
-            self.refresh_inline_file_diff();
+            self.refresh_inline_file_diff_after_scan();
         }
         true
     }
@@ -308,12 +308,6 @@ impl App {
     /// as the panel decides (ADR-0009).
     fn refresh_inline_file_diff(&mut self) {
         self.inline_panel.forget_failure();
-        // After changes on disk, the watcher already reads the shown file
-        // again if it changed (`follow_disk_changes_in_file_diff`), keeping
-        // the panel's scroll; reading it here too would race that refresh.
-        if self.scan.finished_for_change() && self.inline_session_on_selected_row() {
-            return;
-        }
         match self.inline_panel.after_scan(&self.inline_facts()) {
             inline_file_diff::AfterScan::Keep => {}
             inline_file_diff::AfterScan::Reload => {
@@ -323,6 +317,22 @@ impl App {
             }
             inline_file_diff::AfterScan::Close => self.file_diff.close(),
         }
+    }
+
+    /// [`App::refresh_inline_file_diff`] after a scan, except for the shown
+    /// row after a scan for changes on disk: the watcher already reads that
+    /// file again if it changed (`follow_disk_changes_in_file_diff`),
+    /// keeping the panel's scroll, and reading it here too would race that
+    /// refresh. Only a scan's own result knows which kind it was.
+    fn refresh_inline_file_diff_after_scan(&mut self) {
+        if self.scan.finished_for_change()
+            && self.inline_session_on_selected_row()
+            && !self.file_diff.content().is_dirty()
+        {
+            self.inline_panel.forget_failure();
+            return;
+        }
+        self.refresh_inline_file_diff();
     }
 
     /// Whether File Diff's session is open on the selected Directory Tree
@@ -749,7 +759,7 @@ impl App {
             .navigation
             .is_above(ViewMode::FileDiff, ViewMode::DirectoryTree)
         {
-            self.refresh_inline_file_diff();
+            self.refresh_inline_file_diff_after_scan();
         }
     }
 
