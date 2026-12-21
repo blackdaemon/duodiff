@@ -1020,7 +1020,7 @@ pub fn reread_changed_pair(
 /// [`FileInfo`] for the entry at `path`, read the way the scan reads a
 /// directory entry: a symlink is described by the link itself and never
 /// counts as a directory.
-fn listed_info_at(path: &Path) -> Option<FileInfo> {
+pub(crate) fn listed_info_at(path: &Path) -> Option<FileInfo> {
     let meta = fs::symlink_metadata(path).ok()?;
     Some(FileInfo {
         size: meta.len(),

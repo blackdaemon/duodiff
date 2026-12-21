@@ -140,6 +140,12 @@ impl ScanState {
         self.finished_for_change
     }
 
+    /// Whether the scan [`ScanState::take_next`] handed out last was asked
+    /// for only by changes on disk.
+    pub(crate) fn taken_for_change(&self) -> bool {
+        self.starting_for_change
+    }
+
     /// This session compares two files: drop any scan asked for, and every
     /// one asked for from now on (Issue #327, ADR-0004).
     pub(crate) fn never_scan(&mut self) {
@@ -303,6 +309,9 @@ pub(crate) fn run_requests<G: crate::terminal::TerminalGuard>(
         }
     }
     if let Some(job) = app.scan_mut().take_next() {
+        if app.changes_settled_before_scan() {
+            return;
+        }
         let generation = app.scan_mut().begin();
         let (left_ignore, right_ignore) = app.ignore_matchers();
         start(

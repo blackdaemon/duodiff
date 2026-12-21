@@ -150,6 +150,9 @@ pub struct App {
     confirm_modal: Option<ConfirmModal>,
     /// Transient status toast: (message, is_error, created_at)
     status_message: Option<(String, bool, Instant)>,
+    /// Changes on disk, on the side each happened, that a scan has to
+    /// settle; see [`App::changes_settled_before_scan`].
+    unsettled_changes: Vec<(Side, PathBuf)>,
     directory_tree: DirectoryTreeState,
     /// Which pane has focus, on the Directory Tree and File Diff alike.
     active_side: Side,
@@ -216,6 +219,7 @@ impl App {
             palette: PaletteState::default(),
             confirm_modal: None,
             status_message,
+            unsettled_changes: Vec::new(),
             directory_tree: DirectoryTreeState::default(),
             // A session starts on the left pane.
             active_side: Side::Left,
@@ -377,8 +381,18 @@ impl App {
             return;
         }
         if self.file_pair.is_none() {
-            let changed = self.changed_entries(paths);
+            let mut changes = self.changed_entries(paths);
+            if !self.scan.in_progress() {
+                // What reads as listed changes nothing shown; a write duodiff
+                // made, say, its rows already follow.
+                changes.retain(|(side, relative)| !self.reads_as_listed(*side, relative));
+            }
+            let changed: std::collections::BTreeSet<PathBuf> = changes
+                .iter()
+                .map(|(_, relative)| relative.clone())
+                .collect();
             let reread = !self.scan.in_progress() && changed.len() <= MAX_PAIRS_REREAD;
+            let mut unsettled = std::collections::BTreeSet::new();
             let mut covering: Option<PathBuf> = None;
             let mut updated: Option<PathBuf> = None;
             for relative in changed {
@@ -395,9 +409,17 @@ impl App {
                 {
                     Some(true) => updated = widen(updated),
                     Some(false) => {}
-                    None => covering = widen(covering),
+                    None => {
+                        covering = widen(covering);
+                        unsettled.insert(relative);
+                    }
                 }
             }
+            self.unsettled_changes.extend(
+                changes
+                    .into_iter()
+                    .filter(|(_, relative)| unsettled.contains(relative)),
+            );
             if let Some(dir) = covering {
                 self.scan.request_after_change(dir);
             }
@@ -409,10 +431,10 @@ impl App {
         self.follow_disk_changes_in_file_diff(paths);
     }
 
-    /// The paths, relative to both roots, of the changes in `paths` a scan
-    /// would see, each once.
-    fn changed_entries(&mut self, paths: &[PathBuf]) -> std::collections::BTreeSet<PathBuf> {
-        let mut changed = std::collections::BTreeSet::new();
+    /// The changes in `paths` a scan would see: the side each happened on,
+    /// and its path relative to that side's root.
+    fn changed_entries(&mut self, paths: &[PathBuf]) -> Vec<(Side, PathBuf)> {
+        let mut changed = Vec::new();
         for side in Side::BOTH {
             let root = self.roots.side_mut(side);
             let mut ignored_dirs = std::collections::HashMap::new();
@@ -423,10 +445,43 @@ impl App {
                 if change_is_ignored(&mut root.ignore, &mut ignored_dirs, path, relative) {
                     continue;
                 }
-                changed.insert(relative.to_path_buf());
+                changed.push((side, relative.to_path_buf()));
             }
         }
         changed
+    }
+
+    /// Whether the entry at `relative` on `side` reads on disk exactly as the
+    /// tree lists it there, both absent included. Only that side is read:
+    /// the other, perhaps over a slow filesystem (sshfs), did not change.
+    fn reads_as_listed(&self, side: Side, relative: &Path) -> bool {
+        let listed = self
+            .directory_tree
+            .root_node()
+            .and_then(|root| listed_on(root, side, relative))
+            .and_then(|node| listed_side(node, side));
+        let on_disk = crate::diff::listed_info_at(&self.roots.side(side).path.join(relative));
+        listed == on_disk.as_ref()
+    }
+
+    /// Before a scan that only changes on disk asked for starts: whether
+    /// each of those changes reads as listed by now, as after a write
+    /// duodiff itself made while they came in (a copy running in the
+    /// background, say), so the scan has nothing to find and is dropped.
+    /// The changes are forgotten either way, as a scan that starts covers
+    /// them.
+    pub(crate) fn changes_settled_before_scan(&mut self) -> bool {
+        if !self.scan.taken_for_change() {
+            if !self.scan.in_progress() {
+                self.unsettled_changes.clear();
+            }
+            return false;
+        }
+        let changes = std::mem::take(&mut self.unsettled_changes);
+        !changes.is_empty()
+            && changes
+                .iter()
+                .all(|(side, relative)| self.reads_as_listed(*side, relative))
     }
 
     /// Read the file pair at `relative` again in place after a change on
@@ -775,7 +830,9 @@ impl App {
     /// test sees only what the next step asks for.
     #[cfg(test)]
     pub(crate) fn take_pending(&mut self) -> (Option<crate::scan::ScanJob>, Option<bool>) {
-        (self.scan.take_next(), self.take_mouse_capture())
+        let job = self.scan.take_next();
+        let job = job.filter(|_| !self.changes_settled_before_scan());
+        (job, self.take_mouse_capture())
     }
 
     /// Flip between the dark and light theme and persist the choice.
@@ -1593,6 +1650,36 @@ impl App {
 }
 
 /// Depth-first lookup of the aligned node at `relative_path`.
+/// The node listed at `relative` on `side`, found by walking down from
+/// `root` along that side's paths.
+fn listed_on<'a>(root: &'a AlignedNode, side: Side, relative: &Path) -> Option<&'a AlignedNode> {
+    let side_path = |node: &'a AlignedNode| {
+        listed_side(node, side)?;
+        match side {
+            Side::Left => node.left_relative_path(),
+            Side::Right => node.right_relative_path(),
+        }
+    };
+    let mut node = root;
+    loop {
+        if side_path(node) == Some(relative) {
+            return Some(node);
+        }
+        node = node
+            .children
+            .iter()
+            .find(|child| side_path(child).is_some_and(|path| relative.starts_with(path)))?;
+    }
+}
+
+/// What `node` lists on `side`, if it is there.
+fn listed_side(node: &AlignedNode, side: Side) -> Option<&FileInfo> {
+    match side {
+        Side::Left => node.left.as_ref(),
+        Side::Right => node.right.as_ref(),
+    }
+}
+
 fn find_node<'a>(node: &'a AlignedNode, relative_path: &Path) -> Option<&'a AlignedNode> {
     if node.relative_path == relative_path
         || node.left_relative_path.as_deref() == Some(relative_path)
@@ -2977,8 +3064,7 @@ mod tests {
     #[test]
     fn a_change_on_disk_that_changes_nothing_shown_is_silent() {
         let (left, right, mut app) = scanned_app(&["dir/a.txt"]);
-        // A path the tree does not list is left to a scan.
-        app.apply_disk_changes(&[left.path().join("dir/gone.txt")]);
+        app.scan_mut().request_after_change(PathBuf::from("dir"));
         finish_subtree_scan(&mut app, left.path(), right.path());
         assert_eq!(app.status_toast(), None);
     }
@@ -3025,6 +3111,64 @@ mod tests {
         assert_eq!(
             app.status_toast(),
             Some(("Updated 'dir/' after changes on disk", false))
+        );
+    }
+
+    /// A change that reads as listed on the side it happened is settled
+    /// without reading the other side, which may be on a slow filesystem:
+    /// here the other side's file is gone unnoticed, and nothing looks.
+    #[test]
+    fn a_change_that_reads_as_listed_leaves_the_other_side_unread() {
+        let (left, right, mut app) = scanned_app(&["dir/a.txt"]);
+        std::fs::remove_file(left.path().join("dir/a.txt")).unwrap();
+
+        app.apply_disk_changes(&[right.path().join("dir/a.txt")]);
+
+        assert_eq!(app.take_pending(), (None, None), "no scan");
+        let listed = find_node(
+            app.directory_tree().root_node().unwrap(),
+            Path::new("dir/a.txt"),
+        )
+        .unwrap();
+        assert!(listed.left.is_some(), "the row is as it was");
+    }
+
+    /// Changes that came in while duodiff wrote (a copy running in the
+    /// background holds scans back) ask for a scan; when the write's own
+    /// update of the tree has settled them all before it starts, it is
+    /// dropped. One they do not all read as listed for still runs.
+    #[test]
+    fn a_scan_for_changes_a_write_settled_meanwhile_is_dropped() {
+        let (left, right, mut app) = scanned_app(&["dir/a.txt"]);
+        std::fs::write(left.path().join("dir/new.txt"), "new").unwrap();
+        let rescanned = |app: &mut App| {
+            let root = crate::diff::align_directories_with_shared_matcher(
+                left.path(),
+                right.path(),
+                Path::new(""),
+                false,
+                &IgnoreMatcher::default(),
+            )
+            .unwrap();
+            app.directory_tree_mut().set_root_node(root);
+        };
+        rescanned(&mut app);
+
+        std::fs::write(right.path().join("dir/new.txt"), "new").unwrap();
+        app.apply_disk_changes(&[right.path().join("dir/new.txt")]);
+        rescanned(&mut app);
+        assert_eq!(
+            app.take_pending(),
+            (None, None),
+            "settled before it started"
+        );
+
+        std::fs::write(right.path().join("dir/other.txt"), "other").unwrap();
+        app.apply_disk_changes(&[right.path().join("dir/other.txt")]);
+        assert_eq!(
+            app.take_pending(),
+            (Some(crate::scan::ScanJob::Directory("dir".into())), None),
+            "not settled"
         );
     }
 
