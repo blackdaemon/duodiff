@@ -192,6 +192,10 @@ pub struct AppSettings {
     /// Unchanged context lines kept around each change in the diff view when not
     /// showing the full file (`FileDiffState::show_full`). Adjustable from the Config screen.
     pub diff_context: usize,
+    /// Rows kept visible above and below the Directory Tree cursor as it
+    /// moves, like vim's `scrolloff`. Default 5; 0 lets the cursor reach the
+    /// edge. Read at startup.
+    pub scrolloff: usize,
     /// The inline File Diff panel's share of the Directory Tree's screen
     /// height, 20–80 in steps of 5. Adjusted by the panel's grow/shrink
     /// Commands.
@@ -221,6 +225,7 @@ impl Default for AppSettings {
             mouse: true,
             theme: ThemeChoice::Dark,
             diff_context: 3,
+            scrolloff: 5,
             inline_diff_height_percent: INLINE_DIFF_HEIGHT_DEFAULT,
             scan_mode: ScanMode::Fast,
             global_exclusions: vec![
@@ -886,6 +891,7 @@ mod tests {
             mouse: false,
             theme: ThemeChoice::Dark,
             diff_context: 3,
+            scrolloff: 5,
             inline_diff_height_percent: INLINE_DIFF_HEIGHT_DEFAULT,
             scan_mode: ScanMode::Fast,
             global_exclusions: AppSettings::default().global_exclusions,
@@ -919,6 +925,7 @@ mod tests {
             mouse: true,
             theme: crate::theme::ThemeChoice::Light,
             diff_context: 3,
+            scrolloff: 5,
             inline_diff_height_percent: INLINE_DIFF_HEIGHT_DEFAULT,
             scan_mode: ScanMode::Fast,
             global_exclusions: AppSettings::default().global_exclusions,
@@ -944,6 +951,7 @@ mod tests {
             mouse: true,
             theme: ThemeChoice::Dark,
             diff_context: 10,
+            scrolloff: 5,
             inline_diff_height_percent: INLINE_DIFF_HEIGHT_DEFAULT,
             scan_mode: ScanMode::Fast,
             global_exclusions: AppSettings::default().global_exclusions,
@@ -1016,6 +1024,7 @@ mod tests {
             mouse: true,
             theme: ThemeChoice::Dark,
             diff_context: 3,
+            scrolloff: 5,
             inline_diff_height_percent: INLINE_DIFF_HEIGHT_DEFAULT,
             scan_mode: ScanMode::Precise,
             global_exclusions: AppSettings::default().global_exclusions,

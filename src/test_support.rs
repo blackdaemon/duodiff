@@ -438,6 +438,7 @@ pub fn seeded_settings() -> crate::settings::AppSettings {
         mouse: false,
         theme: crate::theme::ThemeChoice::Light,
         diff_context: 7,
+        scrolloff: 2,
         inline_diff_height_percent: crate::settings::AppSettings::default()
             .inline_diff_height_percent,
         scan_mode: crate::settings::ScanMode::Precise,
