@@ -277,7 +277,11 @@ fn copy_within_file_pair(app: &mut App, direction: app::CopyDirection) -> Outcom
     let name = source.name();
     let written = match source.captured_bytes() {
         Some(bytes) => std::fs::write(destination.target_path(), bytes),
-        None => std::fs::copy(source.target_path(), destination.target_path()).map(|_| ()),
+        None => std::fs::copy(source.target_path(), destination.target_path()).map(|_| {
+            if let Ok(meta) = std::fs::metadata(source.target_path()) {
+                crate::write::keep_modified_time(&meta, destination.target_path());
+            }
+        }),
     };
     if let Err(e) = written {
         return copy_failed(e);
