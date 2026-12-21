@@ -137,6 +137,8 @@ pub struct App {
     /// the pair is loaded or saved so drawing never touches the filesystem.
     file_pair_info: Pair<Option<FileInfo>>,
     scan: crate::scan::ScanState,
+    /// The confirmed copy running in the background, if any.
+    copy: crate::copy::CopyState,
     /// The Screen shown, and where Back leads from it.
     navigation: navigation::Navigation,
     file_diff: file_diff_session::FileDiffSession,
@@ -207,6 +209,7 @@ impl App {
             file_pair: None,
             file_pair_info: Pair::default(),
             scan: crate::scan::ScanState::default(),
+            copy: crate::copy::CopyState::default(),
             navigation: navigation::Navigation::starting_on(ViewMode::DirectoryTree),
             file_diff: file_diff_session::FileDiffSession::with_context(settings.diff_context),
             settings: crate::settings::SettingsState::new(settings, store, &overrides),
@@ -508,6 +511,90 @@ impl App {
         self.scan.request_directory(path);
     }
 
+    /// The confirmed copy running in the background, if any.
+    pub(crate) fn copy(&self) -> &crate::copy::CopyState {
+        &self.copy
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copy_mut(&mut self) -> &mut crate::copy::CopyState {
+        &mut self.copy
+    }
+
+    /// Start showing `job` as the running copy. File Diff closes first, as
+    /// the file it shows is about to change.
+    pub(crate) fn begin_copy(&mut self, job: &crate::copy::CopyJob) {
+        self.leave_file_diff();
+        self.copy.begin(job);
+    }
+
+    /// Take a progress report from the running copy.
+    pub(crate) fn apply_copy_progress(&mut self, done: crate::write::Copied) {
+        self.copy.progress(done);
+    }
+
+    /// Follow a finished copy: report it, and have the tree follow where it
+    /// landed. A failure may have written part of it, which only a scan of
+    /// that directory finds.
+    pub(crate) fn apply_copy_finished(
+        &mut self,
+        relative_path: &Path,
+        name: &str,
+        destination: &Path,
+        result: Result<(), String>,
+    ) {
+        self.copy.finish();
+        let copied_is_dir = std::fs::symlink_metadata(destination)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false);
+        match result {
+            Ok(()) => {
+                self.request_subtree_rescan(relative_path, copied_is_dir);
+                self.set_status(format!("Copied '{name}'"), false);
+            }
+            Err(error) => {
+                let landed = if copied_is_dir {
+                    relative_path
+                } else {
+                    relative_path.parent().unwrap_or(Path::new(""))
+                };
+                self.scan.request_directory(landed.to_path_buf());
+                self.set_status(format!("Copy failed: {error}"), true);
+            }
+        }
+    }
+
+    /// The files (symlinks included) and bytes the scan listed at
+    /// `relative_path` on `side`, a directory's descendants included.
+    pub fn scanned_totals(&self, relative_path: &Path, side: Side) -> crate::write::Copied {
+        fn add(node: &AlignedNode, side: Side, total: &mut crate::write::Copied) {
+            let info = match side {
+                Side::Left => node.left.as_ref(),
+                Side::Right => node.right.as_ref(),
+            };
+            let Some(info) = info else {
+                return;
+            };
+            if info.is_dir {
+                for child in &node.children {
+                    add(child, side, total);
+                }
+            } else {
+                total.files += 1;
+                total.bytes += info.size;
+            }
+        }
+        let mut total = crate::write::Copied::default();
+        if let Some(node) = self
+            .directory_tree
+            .root_node()
+            .and_then(|root| find_node(root, relative_path))
+        {
+            add(node, side, &mut total);
+        }
+        total
+    }
+
     /// Apply a finished background scan of the directory at `path`: graft
     /// it into the tree, or scan the whole tree when the directory is no
     /// longer in it. A result from a superseded scan is dropped.
@@ -527,12 +614,24 @@ impl App {
         self.mouse_capture.take()
     }
 
+    /// The scan for the event loop to start now, taken. None while a copy
+    /// runs: a scan asked for meanwhile (a Config change that rescans, say)
+    /// waits for it to finish, as one started then would list a tree the
+    /// copy is still writing, and the copy's own follow-up, finding it
+    /// running, would widen to both whole trees.
+    pub(crate) fn take_next_scan(&mut self) -> Option<crate::scan::ScanJob> {
+        if self.copy.in_progress() {
+            return None;
+        }
+        self.scan.take_next()
+    }
+
     /// What changes have left for the event loop since it last looked —
     /// the scan to start, and the mouse capture to switch to — taken, so a
     /// test sees only what the next step asks for.
     #[cfg(test)]
     pub(crate) fn take_pending(&mut self) -> (Option<crate::scan::ScanJob>, Option<bool>) {
-        (self.scan.take_next(), self.take_mouse_capture())
+        (self.take_next_scan(), self.take_mouse_capture())
     }
 
     /// Flip between the dark and light theme and persist the choice.
@@ -4193,6 +4292,51 @@ mod tests {
             ["first.txt", "a", "a/b", "top.txt", "new", "new/x.txt"],
             "a/b stays collapsed; a directory new to the tree keeps the scanner's default"
         );
+    }
+
+    /// A scan asked for while a copy runs waits until the copy finishes,
+    /// and then starts.
+    #[test]
+    fn a_scan_asked_for_during_a_copy_waits_for_it() {
+        let mut app = App::new(PathBuf::from("/left"), PathBuf::from("/right"));
+        app.begin_copy(&crate::copy::CopyJob {
+            relative_path: PathBuf::from("log"),
+            name: "log".to_string(),
+            source: PathBuf::from("/left/log"),
+            destination: PathBuf::from("/right/log"),
+            destination_root: PathBuf::from("/right"),
+            entries: Some(Vec::new()),
+            total: crate::write::Copied::default(),
+        });
+        app.request_rescan();
+
+        assert_eq!(app.take_pending(), (None, None), "no scan starts mid-copy");
+
+        app.copy_mut().finish();
+        assert_eq!(
+            app.take_pending(),
+            (Some(crate::scan::ScanJob::Full), None),
+            "it starts afterwards"
+        );
+    }
+
+    /// A failed copy may have written part of its entry, so the directory it
+    /// landed in is scanned, and the failure reported.
+    #[test]
+    fn a_failed_copy_scans_where_it_landed() {
+        let mut app = App::new(PathBuf::from("/left"), PathBuf::from("/right"));
+        app.apply_copy_finished(
+            Path::new("dir/a.txt"),
+            "a.txt",
+            Path::new("/right/dir/a.txt"),
+            Err("disk full".to_string()),
+        );
+
+        assert_eq!(
+            app.take_pending(),
+            (Some(crate::scan::ScanJob::Directory("dir".into())), None)
+        );
+        assert_eq!(app.status_toast(), Some(("Copy failed: disk full", true)));
     }
 
     /// A copy at the root changes the root directory, so the whole tree is

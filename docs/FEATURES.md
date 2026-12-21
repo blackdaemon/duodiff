@@ -60,6 +60,13 @@ excluded paths and files created after the scan stay out of it. A copied file
 keeps its source's modified time, as `cp -p` does, so a fast scan shows the
 pair as identical.
 
+A copy runs in the background. One that takes longer than 300 ms shows a
+progress popup: a bar filled by bytes, files and bytes copied out of what the
+scan listed, and the time it has taken.
+The tree stays browsable meanwhile. Another copy, swapping the panes, a rescan,
+and saving wait until it finishes, and so does a rescan a Config change asks
+for. Quitting stops the copy part way.
+
 ## Filter
 
 `/` opens an inline filter bar over the tree, with an optional diffs-only mode.

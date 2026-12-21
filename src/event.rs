@@ -42,6 +42,16 @@ pub enum AppEvent {
         generation: u64,
         result: Result<Box<crate::app::file_diff_session::Loaded>, String>,
     },
+    /// What a running copy has written so far.
+    CopyProgress(crate::write::Copied),
+    /// A copy finished, or stopped at `result`'s error. Only one copy runs at
+    /// a time, so no generation is needed.
+    CopyFinished {
+        relative_path: std::path::PathBuf,
+        name: String,
+        destination: std::path::PathBuf,
+        result: Result<(), String>,
+    },
     Tick,
     UpdateCheckOutcome(crate::upgrade::UpdateCheckOutcome),
 }

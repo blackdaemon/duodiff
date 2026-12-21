@@ -225,7 +225,7 @@ pub(crate) fn run_requests<G: crate::terminal::TerminalGuard>(
             app.mouse_capture_failed(on, error);
         }
     }
-    if let Some(job) = app.scan_mut().take_next() {
+    if let Some(job) = app.take_next_scan() {
         let generation = app.scan_mut().begin();
         let (left_ignore, right_ignore) = app.ignore_matchers();
         start(
