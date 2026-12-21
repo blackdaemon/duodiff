@@ -1075,11 +1075,11 @@ mod tests {
         assert_eq!(read_to_string(copied_path).unwrap(), "left content");
     }
 
-    /// Issue #362: after a copy the event loop scans the copied file's
-    /// directory in the background and grafts it in, so the row shows both
-    /// sides once the scan lands, without the loop waiting on it.
+    /// Issue #362: a copy does not leave the event loop waiting on a scan.
+    /// A copied file is read again in place, so its row shows both sides
+    /// with no scan at all.
     #[tokio::test]
-    async fn a_copy_updates_its_directory_from_a_background_scan() {
+    async fn a_copied_file_updates_its_row_without_a_scan() {
         use std::fs::{create_dir_all, write};
 
         let left = tempdir().unwrap();
@@ -1115,7 +1115,7 @@ mod tests {
             .await;
 
         assert!(right.path().join("nested/b.txt").exists());
-        assert!(!app.scan().in_progress(), "the subtree scan finished");
+        assert!(!app.scan().in_progress());
         let copied = app
             .directory_tree()
             .rows()
@@ -1123,11 +1123,7 @@ mod tests {
             .find(|row| row.relative_path == std::path::Path::new("nested/b.txt"))
             .expect("the copied file is still listed");
         assert!(copied.left.is_some() && copied.right.is_some());
-        assert_eq!(
-            app.scan().generation(),
-            1,
-            "one scan, of the directory alone"
-        );
+        assert_eq!(app.scan().generation(), 0, "no scan ran");
     }
 
     #[tokio::test]

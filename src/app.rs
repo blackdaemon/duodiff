@@ -496,10 +496,15 @@ impl App {
     }
 
     /// Ask for the tree to follow a copy of `copied` (a directory when
-    /// `copied_is_dir`): a background scan of just the directory it landed
-    /// in, when [`ScanState::request_directory`](crate::scan::ScanState::request_directory)
+    /// `copied_is_dir`). A copied file is read again in place on both sides
+    /// when [`App::reread_written_file`] can; otherwise this asks for a
+    /// background scan of just the directory it landed in, when
+    /// [`ScanState::request_directory`](crate::scan::ScanState::request_directory)
     /// can keep it to that.
     pub(crate) fn request_subtree_rescan(&mut self, copied: &Path, copied_is_dir: bool) {
+        if !copied_is_dir && self.reread_written_file(copied) {
+            return;
+        }
         let path = if copied_is_dir {
             copied.to_path_buf()
         } else {
@@ -1186,7 +1191,7 @@ impl App {
     /// Write every dirty side, all-or-nothing; see
     /// [`FileDiffSession::save`](file_diff_session::FileDiffSession::save).
     /// A Directory Tree row's entry follows the save; see
-    /// [`App::follow_saved_entry`].
+    /// [`App::reread_written_file`].
     pub fn save_staged(&mut self) -> Result<StagedSave, std::io::Error> {
         if !self.diff().is_dirty() {
             return Ok(StagedSave::Written);
@@ -1208,38 +1213,97 @@ impl App {
                 self.file_pair_info = pair.as_ref().map(crate::target::FileSide::info);
             }
             if let Some(path) = saved_row {
-                self.follow_saved_entry(&path);
+                // A save follows the tree as a copy of the file does.
+                self.request_subtree_rescan(&path, false);
             }
         }
         Ok(saved)
     }
 
-    /// Bring the Directory Tree entry at `relative_path`, a file pair just
-    /// saved, up to date with disk. A save changes that pair alone, so its two
-    /// files are read again in place, and the directories above it take the
-    /// new state, rather than the whole tree being scanned.
+    /// Bring the Directory Tree entry at `relative_path`, a file duodiff
+    /// just wrote one side of (a save or a copy), up to date with disk: its
+    /// two files are read again in place, and the directories above it take
+    /// the new state, rather than a scan walking the directory again, which
+    /// on a slow filesystem (sshfs) takes long. A side the write created
+    /// makes the entry a pair. Returns whether the tree was updated.
     ///
-    /// When the save changed what the entry is (it created a missing side), or
-    /// a scan already under way listed the entry before the save, this falls
-    /// back to a scan of the entry's directory, as a copy asks for.
-    fn follow_saved_entry(&mut self, relative_path: &Path) {
-        let refreshed = if self.scan.is_idle() {
-            let roots = self.roots.as_ref().map(|root| root.path.as_path());
-            let precise = self.settings.scan_mode().is_precise();
-            self.directory_tree
-                .root_node()
-                .and_then(|root| find_node(root, relative_path))
-                .and_then(|node| {
-                    crate::diff::refresh_file_pair(roots.left, roots.right, node, precise)
-                })
-        } else {
-            None
-        };
-        let grafted =
-            refreshed.is_some_and(|node| self.directory_tree.graft_subtree(relative_path, node));
-        if !grafted {
-            self.request_subtree_rescan(relative_path, false);
+    /// `false`, changing nothing, while a scan is running (it may have
+    /// listed the entry before the write, and its result would undo the
+    /// update; one only asked for lists the tree after it), when [`crate::diff::refresh_file_pair`] cannot tell what
+    /// a scan would list, or when the created side is one that side's
+    /// exclusion rules hide.
+    fn reread_written_file(&mut self, relative_path: &Path) -> bool {
+        if self.scan.in_progress() {
+            return false;
         }
+        let Some(root) = self.directory_tree.root_node() else {
+            return false;
+        };
+        let parent_path = relative_path.parent().unwrap_or(Path::new(""));
+        let (Some(parent), Some(node)) =
+            (find_node(root, parent_path), find_node(root, relative_path))
+        else {
+            return false;
+        };
+        let roots = self.roots.as_ref().map(|root| root.path.as_path());
+        let precise = self.settings.scan_mode().is_precise();
+        let Some(refreshed) =
+            crate::diff::refresh_file_pair(roots.left, roots.right, parent, node, precise)
+        else {
+            return false;
+        };
+        // Each side the write created: where the file is, and the directory
+        // holding it, whose size and time the new entry changed too.
+        let mut created: Vec<(Side, PathBuf, PathBuf)> = Vec::new();
+        for side in Side::BOTH {
+            let (was, file, dir) = match side {
+                Side::Left => (
+                    &node.left,
+                    refreshed.left_relative_path(),
+                    parent.left_relative_path(),
+                ),
+                Side::Right => (
+                    &node.right,
+                    refreshed.right_relative_path(),
+                    parent.right_relative_path(),
+                ),
+            };
+            if was.is_none() {
+                let (Some(file), Some(dir)) = (file, dir) else {
+                    return false;
+                };
+                created.push((side, file.to_path_buf(), dir.to_path_buf()));
+            }
+        }
+        let parent_path = parent_path.to_path_buf();
+        for (side, file, _) in &created {
+            if !matches!(
+                self.roots.side_mut(*side).ignore.is_ignored(file, false),
+                Ok(false)
+            ) {
+                return false;
+            }
+        }
+        for (side, _, dir) in created {
+            let root = self.roots.side(side).path.clone();
+            if !self
+                .directory_tree
+                .reread_directory_info(&parent_path, side, &root, &dir)
+            {
+                return false;
+            }
+        }
+        if !self.directory_tree.graft_subtree(relative_path, refreshed) {
+            return false;
+        }
+        // The inline panel may show the written file as it was before.
+        if !self
+            .navigation
+            .is_above(ViewMode::FileDiff, ViewMode::DirectoryTree)
+        {
+            self.refresh_inline_file_diff();
+        }
+        true
     }
 
     /// Throw away staged edits without touching disk.
@@ -1801,6 +1865,38 @@ mod tests {
         app.sync_inline_file_diff();
         app.finish_file_diff_load();
         assert_eq!(app.inline_file_diff_state(), InlineFileDiffState::Ready);
+    }
+
+    /// A copied file read again in place reloads the inline panel showing
+    /// it, as a rescan does: the panel may have opened the file mid-copy.
+    #[test]
+    fn a_copy_updated_in_place_reloads_the_inline_panel() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::write(left.path().join("c.txt"), "left\n").unwrap();
+        std::fs::write(right.path().join("c.txt"), "right\n").unwrap();
+        let mut app = inline_app(left.path(), right.path());
+        let root = crate::diff::align_directories_with_shared_matcher(
+            left.path(),
+            right.path(),
+            Path::new(""),
+            app.settings().scan_mode().is_precise(),
+            &IgnoreMatcher::default(),
+        )
+        .unwrap();
+        app.set_root_node(root);
+        app.toggle_inline_file_diff();
+        app.sync_inline_file_diff();
+        app.finish_file_diff_load();
+        assert_eq!(app.diff().buffer(Side::Right).lines[0], "right");
+
+        std::fs::copy(left.path().join("c.txt"), right.path().join("c.txt")).unwrap();
+        app.request_subtree_rescan(Path::new("c.txt"), false);
+        assert_eq!(app.take_pending(), (None, None), "no scan is asked for");
+        app.sync_inline_file_diff();
+        app.finish_file_diff_load();
+
+        assert_eq!(app.diff().buffer(Side::Right).lines[0], "left");
     }
 
     /// A file the built-in diff cannot show is reported by the panel against
@@ -2637,8 +2733,10 @@ mod tests {
         path
     }
 
+    /// A copied file is read again in place: no scan, and the row lists
+    /// both sides at once.
     #[test]
-    fn test_subtree_rescan_after_copying_a_nested_file() {
+    fn test_copying_a_nested_file_updates_its_row_without_a_scan() {
         use std::fs::{create_dir_all, write};
         use tempfile::tempdir;
 
@@ -2670,12 +2768,9 @@ mod tests {
         // Simulate copy left → right of b.txt (now both sides have it).
         write(right.path().join("nested/b.txt"), "only-left").unwrap();
         app.request_subtree_rescan(Path::new("nested/b.txt"), false);
-        assert_eq!(
-            finish_subtree_scan(&mut app, left.path(), right.path()),
-            PathBuf::from("nested"),
-            "a copied file rescans its directory"
-        );
+        assert_eq!(app.take_pending(), (None, None), "no scan is asked for");
 
+        assert_tree_matches_a_fresh_scan(&app, left.path(), right.path());
         assert!(
             app.directory_tree()
                 .flat_rows()
@@ -2683,7 +2778,7 @@ mod tests {
                 .any(|r| r.relative_path == *"nested/b.txt"
                     && r.left.is_some()
                     && r.right.is_some()),
-            "copied file should appear on both sides after the subtree rescan"
+            "copied file should appear on both sides"
         );
         // Unrelated root structure should still be present (not empty rebuild only).
         assert!(app.directory_tree().flat_rows().len() >= before_len);
@@ -2766,10 +2861,10 @@ mod tests {
         );
     }
 
-    /// A save that creates the missing side changes what the entry is, which
-    /// a scan of its directory settles, as after a copy.
+    /// A save that creates the missing side makes the entry a pair, read
+    /// again in place as after a copy.
     #[test]
-    fn test_saving_onto_a_missing_side_scans_its_directory() {
+    fn test_saving_onto_a_missing_side_updates_its_entry_without_a_scan() {
         use std::fs::{create_dir_all, write};
 
         let left = tempfile::tempdir().unwrap();
@@ -2781,10 +2876,7 @@ mod tests {
 
         assert_eq!(app.save_staged().unwrap(), StagedSave::Written);
 
-        assert_eq!(
-            finish_subtree_scan(&mut app, left.path(), right.path()),
-            PathBuf::from("nested")
-        );
+        assert_eq!(app.take_pending(), (None, None), "no scan is asked for");
         assert!(app
             .directory_tree()
             .rows()
@@ -2811,6 +2903,198 @@ mod tests {
         assert_eq!(app.save_staged().unwrap(), StagedSave::Written);
 
         assert_eq!(app.take_pending(), (Some(crate::scan::ScanJob::Full), None));
+    }
+
+    /// The tree `app` holds is what a scan of `left` and `right` finds now,
+    /// in the session's scan mode.
+    fn assert_tree_matches_a_fresh_scan(app: &App, left: &Path, right: &Path) {
+        let scanned = crate::diff::align_directories_with_shared_matcher(
+            left,
+            right,
+            Path::new(""),
+            app.settings().scan_mode().is_precise(),
+            &IgnoreMatcher::default(),
+        )
+        .unwrap();
+        assert_eq!(app.directory_tree().root_node(), Some(&scanned));
+    }
+
+    /// Copy `name` (a file, or `dir/file`) from `from` to `to`, the way a
+    /// confirmed copy writes it.
+    fn copy_file(from: &Path, to: &Path, name: &str) {
+        std::fs::copy(from.join(name), to.join(name)).unwrap();
+    }
+
+    /// A tree of `left` and `right` as scanned, in a session on them.
+    fn app_on_scanned(left: &Path, right: &Path) -> App {
+        let mut app = App::new(left.to_path_buf(), right.to_path_buf());
+        let root = crate::diff::align_directories_with_shared_matcher(
+            left,
+            right,
+            Path::new(""),
+            app.settings().scan_mode().is_precise(),
+            &IgnoreMatcher::default(),
+        )
+        .unwrap();
+        app.set_root_node(root);
+        app
+    }
+
+    /// A file copied at the top level is read again in place too, instead
+    /// of the copy into the root scanning both whole trees, onto a side that
+    /// had it or one that did not.
+    #[test]
+    fn copying_a_top_level_file_updates_its_row_without_a_scan() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::write(left.path().join("both.txt"), "left\n").unwrap();
+        std::fs::write(right.path().join("both.txt"), "right, longer\n").unwrap();
+        std::fs::write(left.path().join("new.txt"), "only left\n").unwrap();
+        std::fs::create_dir(left.path().join("dir")).unwrap();
+        std::fs::create_dir(right.path().join("dir")).unwrap();
+        let mut app = app_on_scanned(left.path(), right.path());
+
+        copy_file(left.path(), right.path(), "both.txt");
+        app.request_subtree_rescan(Path::new("both.txt"), false);
+        assert_eq!(app.take_pending(), (None, None), "no scan is asked for");
+        copy_file(left.path(), right.path(), "new.txt");
+        app.request_subtree_rescan(Path::new("new.txt"), false);
+        assert_eq!(app.take_pending(), (None, None), "no scan is asked for");
+
+        assert_tree_matches_a_fresh_scan(&app, left.path(), right.path());
+    }
+
+    /// A scan only asked for lists the tree after the copy, so it does not
+    /// keep the copied file from being read again in place; it still runs.
+    #[test]
+    fn a_copy_with_a_scan_queued_updates_its_row_and_keeps_the_scan() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::create_dir(left.path().join("nested")).unwrap();
+        std::fs::create_dir(right.path().join("nested")).unwrap();
+        std::fs::write(left.path().join("nested/new.txt"), "only left\n").unwrap();
+        let mut app = app_on_scanned(left.path(), right.path());
+        app.request_rescan();
+
+        copy_file(left.path(), right.path(), "nested/new.txt");
+        app.request_subtree_rescan(Path::new("nested/new.txt"), false);
+
+        assert_tree_matches_a_fresh_scan(&app, left.path(), right.path());
+        assert_eq!(app.take_pending(), (Some(crate::scan::ScanJob::Full), None));
+    }
+
+    /// In precise mode a large pair of equal size would be compared on the
+    /// event loop; a background scan of its directory compares it instead.
+    #[test]
+    fn a_large_copy_in_precise_mode_scans_its_directory() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::create_dir(left.path().join("nested")).unwrap();
+        std::fs::create_dir(right.path().join("nested")).unwrap();
+        let size = crate::diff::MAX_REFRESH_COMPARE_BYTES as usize + 1;
+        std::fs::write(left.path().join("nested/big.bin"), vec![b'a'; size]).unwrap();
+        let mut app = app_on_scanned(left.path(), right.path());
+        app.switch_scan_mode(crate::settings::ScanMode::Precise);
+        app.take_pending();
+
+        copy_file(left.path(), right.path(), "nested/big.bin");
+        app.request_subtree_rescan(Path::new("nested/big.bin"), false);
+
+        assert_eq!(
+            app.take_pending(),
+            (Some(crate::scan::ScanJob::Directory("nested".into())), None)
+        );
+    }
+
+    /// A file copied right to left, onto a side that did not have it, in a
+    /// folder present on both sides.
+    #[test]
+    fn copying_right_to_left_onto_a_missing_side_updates_its_row() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::create_dir(left.path().join("nested")).unwrap();
+        std::fs::create_dir(right.path().join("nested")).unwrap();
+        std::fs::write(right.path().join("nested/new.txt"), "only right\n").unwrap();
+        let mut app = app_on_scanned(left.path(), right.path());
+
+        copy_file(right.path(), left.path(), "nested/new.txt");
+        app.request_subtree_rescan(Path::new("nested/new.txt"), false);
+
+        assert_eq!(app.take_pending(), (None, None), "no scan is asked for");
+        assert_tree_matches_a_fresh_scan(&app, left.path(), right.path());
+    }
+
+    /// What reading the file again cannot settle is left to a scan of its
+    /// directory: a folder the copy had to create, a copy that wrote
+    /// nothing, and a pair whose names differ only by case.
+    #[test]
+    fn a_copy_reading_again_cannot_settle_scans_its_directory() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(left.path().join("only_left")).unwrap();
+        std::fs::write(left.path().join("only_left/a.txt"), "a\n").unwrap();
+        std::fs::create_dir(left.path().join("nested")).unwrap();
+        std::fs::create_dir(right.path().join("nested")).unwrap();
+        std::fs::write(left.path().join("nested/lost.txt"), "x\n").unwrap();
+        std::fs::write(left.path().join("nested/case.txt"), "x\n").unwrap();
+        std::fs::write(right.path().join("nested/CASE.txt"), "y\n").unwrap();
+        let mut app = app_on_scanned(left.path(), right.path());
+
+        std::fs::create_dir(right.path().join("only_left")).unwrap();
+        copy_file(left.path(), right.path(), "only_left/a.txt");
+        app.request_subtree_rescan(Path::new("only_left/a.txt"), false);
+        assert_eq!(
+            app.take_pending(),
+            (
+                Some(crate::scan::ScanJob::Directory("only_left".into())),
+                None
+            ),
+            "the copy created the folder"
+        );
+
+        app.request_subtree_rescan(Path::new("nested/lost.txt"), false);
+        assert_eq!(
+            app.take_pending(),
+            (Some(crate::scan::ScanJob::Directory("nested".into())), None),
+            "the copy wrote nothing"
+        );
+
+        // The scan pairs `case.txt` with `CASE.txt` as a case conflict; a
+        // copy under the left name adds a second right entry beside it.
+        copy_file(left.path(), right.path(), "nested/case.txt");
+        app.request_subtree_rescan(Path::new("nested/case.txt"), false);
+        assert_eq!(
+            app.take_pending(),
+            (Some(crate::scan::ScanJob::Directory("nested".into())), None),
+            "the pair differs only by case"
+        );
+    }
+
+    /// A copied file that the destination side's exclusion rules hide is
+    /// left to a scan, which does not list it there.
+    #[test]
+    fn a_copy_onto_a_side_that_hides_it_scans_its_directory() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::create_dir(left.path().join("nested")).unwrap();
+        std::fs::create_dir(right.path().join("nested")).unwrap();
+        std::fs::write(left.path().join("nested/x.log"), "x\n").unwrap();
+        let mut app = app_on_scanned(left.path(), right.path());
+        app.roots.right.ignore = IgnoreMatcher::for_root(
+            right.path().to_path_buf(),
+            &["*.log".to_string()],
+            true,
+            &[],
+        )
+        .unwrap();
+
+        copy_file(left.path(), right.path(), "nested/x.log");
+        app.request_subtree_rescan(Path::new("nested/x.log"), false);
+
+        assert_eq!(
+            app.take_pending(),
+            (Some(crate::scan::ScanJob::Directory("nested".into())), None)
+        );
     }
 
     #[test]

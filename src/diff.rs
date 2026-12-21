@@ -969,35 +969,56 @@ pub fn replace_subtree(root: &mut AlignedNode, path: &Path, new_node: AlignedNod
     false
 }
 
-/// Read a file pair again after one of its sides was written, and return
-/// `node` with both sides' size, modification time, and state as a scan would
-/// find them now. Graft the result with [`replace_subtree`].
+/// The most bytes per side [`refresh_file_pair`] compares in place.
+pub const MAX_REFRESH_COMPARE_BYTES: u64 = 1024 * 1024;
+
+/// Read a file entry again after duodiff wrote one of its sides (a save or a
+/// copy), and return `node` with both sides' size, modification time, and
+/// state as a scan would find them now. `parent` is the directory node
+/// holding `node`. Graft the result with [`replace_subtree`].
 ///
-/// `None` when `node` is not a file on both sides, before or after: a side
-/// that was missing, became a directory, or cannot be read changes the
-/// entry's shape, which only a scan of its directory can settle.
+/// A side that was missing may have been created: it is looked for under
+/// the name of the side that was there, in `parent`'s directory on its own
+/// side, and `node` becomes a pair.
+///
+/// `None` when that is not enough to know what a scan would list: a side
+/// that was or became a directory or cannot be read, a side still missing,
+/// a parent directory missing on the created side, or a case clash (`node`
+/// already has one, or the created name differs only by case from a
+/// sibling's). Only a scan of the directory can settle those. `None` too
+/// when precise mode would compare more than [`MAX_REFRESH_COMPARE_BYTES`]
+/// of content: this runs on the event loop, and a background scan does not
+/// freeze the screen while a large file is read over a slow filesystem.
 pub fn refresh_file_pair(
     left_root: &Path,
     right_root: &Path,
+    parent: &AlignedNode,
     node: &AlignedNode,
     precise_mode: bool,
 ) -> Option<AlignedNode> {
-    let was_file = |info: &Option<FileInfo>| info.as_ref().is_some_and(|f| !f.is_dir);
-    if !was_file(&node.left) || !was_file(&node.right) {
+    if node.has_case_conflict || node.is_ambiguous_case_collision || !node.children.is_empty() {
         return None;
     }
-    let left_rel = node.left_relative_path()?;
-    let right_rel = node.right_relative_path()?;
-    let left = file_info_at(&left_root.join(left_rel)).filter(|f| !f.is_dir)?;
-    let right = file_info_at(&right_root.join(right_rel)).filter(|f| !f.is_dir)?;
+    let left_rel = written_file_path(parent, node, Side::Left)?;
+    let right_rel = written_file_path(parent, node, Side::Right)?;
+    let left = file_info_at(&left_root.join(&left_rel)).filter(|f| !f.is_dir)?;
+    let right = file_info_at(&right_root.join(&right_rel)).filter(|f| !f.is_dir)?;
+    if precise_mode && left.size == right.size && left.size > MAX_REFRESH_COMPARE_BYTES {
+        return None;
+    }
     let state = refreshed_file_state(
-        &left_root.join(left_rel),
-        &right_root.join(right_rel),
+        &left_root.join(&left_rel),
+        &right_root.join(&right_rel),
         &left,
         &right,
         precise_mode,
     );
+    let name_of = |rel: &Path| rel.file_name().map(|n| n.to_string_lossy().into_owned());
     Some(AlignedNode {
+        left_name: node.left_name.clone().or_else(|| name_of(&left_rel)),
+        right_name: node.right_name.clone().or_else(|| name_of(&right_rel)),
+        left_relative_path: Some(left_rel),
+        right_relative_path: Some(right_rel),
         left: Some(left),
         right: Some(right),
         state,
@@ -1005,7 +1026,99 @@ pub fn refresh_file_pair(
     })
 }
 
-/// The state of a file pair read again after a save: a size mismatch differs
+/// Where `node`'s file on `side` is, relative to that side's root: where it
+/// was listed, or, for a side that was missing, the other side's name in
+/// `parent`'s directory on `side`. `None` for a side listed as a directory,
+/// and for a missing side whose name would be ambiguous or whose directory
+/// is not there.
+fn written_file_path(parent: &AlignedNode, node: &AlignedNode, side: Side) -> Option<PathBuf> {
+    let (info, other_name) = match side {
+        Side::Left => (&node.left, node.right_name.as_deref()),
+        Side::Right => (&node.right, node.left_name.as_deref()),
+    };
+    match info {
+        Some(info) if info.is_dir => None,
+        Some(_) => match side {
+            Side::Left => node.left_relative_path(),
+            Side::Right => node.right_relative_path(),
+        }
+        .map(Path::to_path_buf),
+        None => {
+            let name = other_name.unwrap_or(&node.name);
+            let parent_is_dir = match side {
+                Side::Left => &parent.left,
+                Side::Right => &parent.right,
+            }
+            .as_ref()
+            .is_some_and(|f| f.is_dir);
+            let clashes = parent.children.iter().any(|sibling| {
+                let sibling_name = match side {
+                    Side::Left => sibling.left_name.as_deref(),
+                    Side::Right => sibling.right_name.as_deref(),
+                };
+                sibling_name.is_some_and(|other| other.to_lowercase() == name.to_lowercase())
+            });
+            if !parent_is_dir || clashes {
+                return None;
+            }
+            let dir = match side {
+                Side::Left => parent.left_relative_path(),
+                Side::Right => parent.right_relative_path(),
+            }?;
+            Some(dir.join(name))
+        }
+    }
+}
+
+/// Read the directory at `relative_path` on `side` (under `root`) again and
+/// record its size and modification time on the node at `path` in `tree`,
+/// as after an entry was created in it. Returns whether the node was found
+/// and the directory could be read.
+pub fn reread_directory_info(
+    tree: &mut AlignedNode,
+    path: &Path,
+    side: Side,
+    root: &Path,
+    relative_path: &Path,
+) -> bool {
+    let Some(info) = file_info_at(&root.join(relative_path)).filter(|f| f.is_dir) else {
+        return false;
+    };
+    let Some(node) = find_node_mut(tree, path) else {
+        return false;
+    };
+    match side {
+        Side::Left => node.left = Some(info),
+        Side::Right => node.right = Some(info),
+    }
+    true
+}
+
+/// The node at `path` in `tree`, matched the way [`replace_subtree`] does.
+fn find_node_mut<'a>(tree: &'a mut AlignedNode, path: &Path) -> Option<&'a mut AlignedNode> {
+    let matches = |node: &AlignedNode| {
+        node.relative_path == path
+            || node.left_relative_path.as_deref() == Some(path)
+            || node.right_relative_path.as_deref() == Some(path)
+    };
+    if matches(tree) {
+        return Some(tree);
+    }
+    let holds = |node: &AlignedNode| {
+        [
+            Some(&node.relative_path),
+            node.left_relative_path.as_ref(),
+            node.right_relative_path.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|p| path.starts_with(p))
+    };
+    let child = tree.children.iter_mut().find(|child| holds(child))?;
+    find_node_mut(child, path)
+}
+
+/// The state of a file pair read again after a write: a size mismatch differs
 /// outright; precise mode then compares content, and fast mode trusts equal
 /// modification times. The scan classifies a pair by the same rules.
 fn refreshed_file_state(
