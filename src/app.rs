@@ -337,7 +337,15 @@ impl App {
     /// Tell the user the Directory Tree changed under `path` after changes
     /// on disk, when they are looking at it and did not ask for the scan.
     fn report_change_on_disk(&mut self, path: &Path) {
-        if !self.scan.finished_for_change() || self.view_mode() != ViewMode::DirectoryTree {
+        if self.scan.finished_for_change() {
+            self.say_tree_updated(path);
+        }
+    }
+
+    /// Say the Directory Tree changed under the directory `path` after
+    /// changes on disk, when the user is looking at it.
+    fn say_tree_updated(&mut self, path: &Path) {
+        if self.view_mode() != ViewMode::DirectoryTree {
             return;
         }
         let message = if path.as_os_str().is_empty() {
@@ -349,25 +357,52 @@ impl App {
         self.set_status(message, false);
     }
 
-    /// Follow `paths`, changed on disk outside duodiff: rescan the directory
-    /// that covers them in the background, and reload File Diff when its pair
-    /// is among them. Changes to what a scan leaves out are ignored.
+    /// Follow `paths`, changed on disk outside duodiff, and reload File Diff
+    /// when its pair is among them. A changed file the tree lists on both
+    /// sides is read again in place (see [`App::reread_changed_pair`]);
+    /// the directory covering the other changes is rescanned in the
+    /// background. Changes to what a scan leaves out are ignored.
     pub fn apply_disk_changes(&mut self, paths: &[PathBuf]) {
         if !self.settings.watch() {
             return;
         }
         if self.file_pair.is_none() {
-            if let Some(dir) = self.changed_directory(paths) {
+            let changed = self.changed_entries(paths);
+            let reread = !self.scan.in_progress() && changed.len() <= MAX_PAIRS_REREAD;
+            let mut covering: Option<PathBuf> = None;
+            let mut updated: Option<PathBuf> = None;
+            for relative in changed {
+                let dir = relative.parent().unwrap_or(Path::new("")).to_path_buf();
+                let widen = |earlier: Option<PathBuf>| {
+                    Some(match earlier {
+                        Some(earlier) => crate::scan::common_ancestor(&earlier, &dir),
+                        None => dir.clone(),
+                    })
+                };
+                match reread
+                    .then(|| self.reread_changed_pair(&relative))
+                    .flatten()
+                {
+                    Some(true) => updated = widen(updated),
+                    Some(false) => {}
+                    None => covering = widen(covering),
+                }
+            }
+            if let Some(dir) = covering {
                 self.scan.request_after_change(dir);
+            }
+            if let Some(dir) = updated {
+                self.file_diff.follow_rows(self.directory_tree.rows());
+                self.say_tree_updated(&dir);
             }
         }
         self.follow_disk_changes_in_file_diff(paths);
     }
 
-    /// The deepest directory, relative to both roots, that holds every
-    /// change in `paths` a scan would see; `None` when it sees none of them.
-    fn changed_directory(&mut self, paths: &[PathBuf]) -> Option<PathBuf> {
-        let mut covering: Option<PathBuf> = None;
+    /// The paths, relative to both roots, of the changes in `paths` a scan
+    /// would see, each once.
+    fn changed_entries(&mut self, paths: &[PathBuf]) -> std::collections::BTreeSet<PathBuf> {
+        let mut changed = std::collections::BTreeSet::new();
         for side in Side::BOTH {
             let root = self.roots.side_mut(side);
             let mut ignored_dirs = std::collections::HashMap::new();
@@ -378,14 +413,34 @@ impl App {
                 if change_is_ignored(&mut root.ignore, &mut ignored_dirs, path, relative) {
                     continue;
                 }
-                let dir = relative.parent().unwrap_or(Path::new(""));
-                covering = Some(match covering {
-                    Some(earlier) => crate::scan::common_ancestor(&earlier, dir),
-                    None => dir.to_path_buf(),
-                });
+                changed.insert(relative.to_path_buf());
             }
         }
-        covering
+        changed
+    }
+
+    /// Read the file pair at `relative` again in place after a change on
+    /// disk, rather than scanning its directory, which on a slow filesystem
+    /// (sshfs) walks it all over the network for one file. `Some(true)` when
+    /// the row changed, `Some(false)` when it reads as listed (a write
+    /// duodiff itself made and already follows, say), `None` when it is not a
+    /// file on both sides before and after, which only a scan settles; see
+    /// [`crate::diff::reread_changed_pair`].
+    fn reread_changed_pair(&mut self, relative: &Path) -> Option<bool> {
+        let node = self
+            .directory_tree
+            .root_node()
+            .and_then(|root| find_node(root, relative))?;
+        let roots = self.roots.as_ref().map(|root| root.path.as_path());
+        let precise = self.settings.scan_mode().is_precise();
+        let reread = crate::diff::reread_changed_pair(roots.left, roots.right, node, precise)?;
+        if &reread == node {
+            return Some(false);
+        }
+        let path = node.relative_path.clone();
+        self.directory_tree
+            .graft_subtree(&path, reread)
+            .then_some(true)
     }
 
     /// Reload File Diff when one of `paths` is a side of its pair: in the
@@ -1636,6 +1691,11 @@ impl App {
         self.detected_diff_tools = tools.into();
     }
 }
+
+/// Changed files at most read again in place after one burst of changes
+/// on disk; more (a checkout, a build) rescan the directory covering them,
+/// as each update in place relists the whole tree.
+const MAX_PAIRS_REREAD: usize = 16;
 
 /// Whether a scan leaves out the change at `path`, `relative` to its root:
 /// it or a directory above it is excluded. A path no longer there may have
@@ -2907,9 +2967,118 @@ mod tests {
     #[test]
     fn a_change_on_disk_that_changes_nothing_shown_is_silent() {
         let (left, right, mut app) = scanned_app(&["dir/a.txt"]);
-        app.apply_disk_changes(&[left.path().join("dir/a.txt")]);
+        // A path the tree does not list is left to a scan.
+        app.apply_disk_changes(&[left.path().join("dir/gone.txt")]);
         finish_subtree_scan(&mut app, left.path(), right.path());
         assert_eq!(app.status_toast(), None);
+    }
+
+    /// The node at `relative` as a scan of `app`'s roots lists it now.
+    fn freshly_scanned(app: &App, left: &Path, right: &Path, relative: &str) -> AlignedNode {
+        let root = crate::diff::align_directories_with_shared_matcher(
+            left,
+            right,
+            Path::new(""),
+            app.settings().scan_mode().is_precise(),
+            &IgnoreMatcher::default(),
+        )
+        .unwrap();
+        find_node(&root, Path::new(relative)).unwrap().clone()
+    }
+
+    /// A changed file the tree lists on both sides is read again in place:
+    /// no scan, its row takes what a scan would list, and the toast says
+    /// so. One that reads as listed, a write duodiff already followed, does
+    /// nothing at all.
+    #[test]
+    fn a_changed_pair_is_read_again_in_place_without_a_scan() {
+        let (left, right, mut app) = scanned_app(&["dir/a.txt", "dir/b.txt"]);
+
+        app.apply_disk_changes(&[right.path().join("dir/a.txt")]);
+        assert_eq!(app.take_pending(), (None, None), "nothing changed");
+        assert_eq!(app.status_toast(), None);
+
+        std::fs::write(right.path().join("dir/a.txt"), "longer than before").unwrap();
+        app.apply_disk_changes(&[right.path().join("dir/a.txt")]);
+
+        assert_eq!(app.take_pending(), (None, None), "no scan is asked for");
+        let listed = find_node(
+            app.directory_tree().root_node().unwrap(),
+            Path::new("dir/a.txt"),
+        )
+        .unwrap()
+        .clone();
+        assert_eq!(
+            listed,
+            freshly_scanned(&app, left.path(), right.path(), "dir/a.txt")
+        );
+        assert_eq!(
+            app.status_toast(),
+            Some(("Updated 'dir/' after changes on disk", false))
+        );
+    }
+
+    /// What reading a pair again cannot settle goes to a scan of the
+    /// directory: a file new on one side, a scan already running (the
+    /// change waits for it), and a burst of more files than are read again
+    /// in place.
+    #[test]
+    fn changes_a_reread_cannot_settle_scan_the_directory() {
+        let files: Vec<String> = (0..=MAX_PAIRS_REREAD)
+            .map(|i| format!("many/f{i:02}"))
+            .collect();
+        let mut all: Vec<&str> = files.iter().map(String::as_str).collect();
+        all.push("dir/a.txt");
+        let (left, right, mut app) = scanned_app(&all);
+
+        std::fs::write(right.path().join("dir/new.txt"), "new").unwrap();
+        app.apply_disk_changes(&[right.path().join("dir/new.txt")]);
+        assert_eq!(
+            app.take_pending(),
+            (Some(crate::scan::ScanJob::Directory("dir".into())), None),
+            "a file new on one side"
+        );
+
+        let burst: Vec<PathBuf> = files.iter().map(|f| left.path().join(f)).collect();
+        for path in &burst {
+            std::fs::write(path, "changed, and longer").unwrap();
+        }
+        app.apply_disk_changes(&burst);
+        assert_eq!(
+            app.take_pending(),
+            (Some(crate::scan::ScanJob::Directory("many".into())), None),
+            "more files than are read again in place"
+        );
+
+        app.scan_mut().begin();
+        std::fs::write(left.path().join("dir/a.txt"), "changed, and longer").unwrap();
+        app.apply_disk_changes(&[left.path().join("dir/a.txt")]);
+        let generation = app.scan().generation();
+        app.apply_scan_error(generation, "done");
+        assert_eq!(
+            app.take_pending(),
+            (Some(crate::scan::ScanJob::Directory("dir".into())), None),
+            "a change seen while a scan runs waits for it"
+        );
+    }
+
+    /// In precise mode a large pair of equal size would be compared on the
+    /// event loop; a background scan of its directory compares it instead.
+    #[test]
+    fn a_large_pair_in_precise_mode_scans_its_directory() {
+        let (left, right, mut app) = scanned_app(&["dir/big.bin"]);
+        app.switch_scan_mode(crate::settings::ScanMode::Precise);
+        app.take_pending();
+        let size = crate::diff::MAX_REREAD_COMPARE_BYTES as usize + 1;
+        std::fs::write(left.path().join("dir/big.bin"), vec![b'a'; size]).unwrap();
+        std::fs::write(right.path().join("dir/big.bin"), vec![b'b'; size]).unwrap();
+
+        app.apply_disk_changes(&[left.path().join("dir/big.bin")]);
+
+        assert_eq!(
+            app.take_pending(),
+            (Some(crate::scan::ScanJob::Directory("dir".into())), None)
+        );
     }
 
     /// Changes a scan leaves out, inside an excluded directory or to one
