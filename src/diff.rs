@@ -939,6 +939,96 @@ pub fn recompute_folder_state_from_children(node: &mut AlignedNode) {
 
 /// Replace the subtree at `path` (relative) with `new_node`, then refresh
 /// ancestor folder states. Returns `false` if `path` is not in the tree.
+/// The node at `path` in the tree under `root`, matched as
+/// [`replace_subtree`] matches it.
+pub fn subtree<'a>(root: &'a AlignedNode, path: &Path) -> Option<&'a AlignedNode> {
+    let matches = |node: &AlignedNode, exact: bool| {
+        let hit = |p: &Path| path == p || (!exact && path.starts_with(p));
+        hit(&node.relative_path)
+            || node.left_relative_path.as_deref().is_some_and(hit)
+            || node.right_relative_path.as_deref().is_some_and(hit)
+    };
+    if matches(root, true) {
+        return Some(root);
+    }
+    let child = root.children.iter().find(|child| matches(child, false))?;
+    subtree(child, path)
+}
+
+/// The most bytes per side [`reread_changed_pair`] compares in place.
+pub const MAX_REREAD_COMPARE_BYTES: u64 = 1024 * 1024;
+
+/// Read a file pair again after a change on disk, and return `node` with
+/// both sides' size, modification time, and state as a scan would find them
+/// now. A pair whose sides read as they were listed comes back unchanged,
+/// without comparing contents again. Graft the result with
+/// [`replace_subtree`].
+///
+/// `None` when `node` is not a file on both sides, before or after: a side
+/// that was missing, became a directory, or cannot be read changes the
+/// entry's shape, which only a scan of its directory can settle. `None` too
+/// when precise mode would compare more than [`MAX_REREAD_COMPARE_BYTES`] of
+/// content: this runs on the event loop, and a background scan does not
+/// freeze the screen while a large file is read over a slow filesystem.
+pub fn reread_changed_pair(
+    left_root: &Path,
+    right_root: &Path,
+    node: &AlignedNode,
+    precise_mode: bool,
+) -> Option<AlignedNode> {
+    let was_file = |info: &Option<FileInfo>| info.as_ref().is_some_and(|f| !f.is_dir);
+    if !was_file(&node.left) || !was_file(&node.right) || !node.children.is_empty() {
+        return None;
+    }
+    let left_path = left_root.join(node.left_relative_path()?);
+    let right_path = right_root.join(node.right_relative_path()?);
+    let left = listed_info_at(&left_path).filter(|f| !f.is_dir)?;
+    let right = listed_info_at(&right_path).filter(|f| !f.is_dir)?;
+    if node.left.as_ref() == Some(&left) && node.right.as_ref() == Some(&right) {
+        return Some(node.clone());
+    }
+    if precise_mode && left.size == right.size && left.size > MAX_REREAD_COMPARE_BYTES {
+        return None;
+    }
+    // The rules the scan classifies a file pair by: a size mismatch differs
+    // outright; precise mode then compares content, and fast mode trusts
+    // equal modification times.
+    let state = if left.size != right.size {
+        different_by_mtime(left.modified, right.modified)
+    } else if precise_mode {
+        match (
+            compute_file_sha256(&left_path),
+            compute_file_sha256(&right_path),
+        ) {
+            (Ok(l), Ok(r)) if l == r => DiffState::Identical,
+            (Ok(_), Ok(_)) => different_by_mtime(left.modified, right.modified),
+            _ => DiffState::Unverified(UnverifiedReason::HashFailed),
+        }
+    } else if left.modified == right.modified {
+        DiffState::Identical
+    } else {
+        DiffState::Unverified(UnverifiedReason::NotCompared)
+    };
+    Some(AlignedNode {
+        left: Some(left),
+        right: Some(right),
+        state,
+        ..node.clone()
+    })
+}
+
+/// [`FileInfo`] for the entry at `path`, read the way the scan reads a
+/// directory entry: a symlink is described by the link itself and never
+/// counts as a directory.
+pub(crate) fn listed_info_at(path: &Path) -> Option<FileInfo> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    Some(FileInfo {
+        size: meta.len(),
+        modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        is_dir: meta.is_dir(),
+    })
+}
+
 pub fn replace_subtree(root: &mut AlignedNode, path: &Path, new_node: AlignedNode) -> bool {
     let matches_root = root.relative_path == path
         || root.left_relative_path.as_deref() == Some(path)

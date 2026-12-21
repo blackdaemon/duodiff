@@ -53,6 +53,14 @@ inline_diff_height_percent = 50
 # CLI flag overrides it for a single session without writing this file.
 scan_mode = "fast"
 
+# Watch the compared directories (or, for two files, their folders) and follow
+# changes made outside duodiff: the Directory Tree rescans the directory that
+# changed and keeps the cursor where it was, and File Diff reloads a changed
+# file unless it has staged changes. Default: true. Turn it off for a very
+# large tree that runs into the system's file watch limit
+# (fs.inotify.max_user_watches on Linux).
+watch = true
+
 # Read each comparison root's nested .gitignore files. Default: true. The
 # --gitignore / --no-gitignore flags override this only for the current session.
 respect_gitignore = true

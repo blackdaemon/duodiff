@@ -32,6 +32,8 @@ pub enum ConfigRowKind {
     /// Toggle for [`crate::settings::AppSettings::scan_mode`]. Applying it
     /// persists, updates the effective mode, and triggers one background rescan.
     ScanMode,
+    /// Toggle for [`crate::settings::AppSettings::watch`].
+    Watch,
     /// Toggle for reading `.gitignore` files during scans.
     RespectGitignore,
     /// Opens the dedicated global exclusion list editor.
@@ -309,6 +311,7 @@ impl ConfigState {
         rows.push(ConfigRowKind::DiffContext);
         rows.push(ConfigRowKind::Header("Scan"));
         rows.push(ConfigRowKind::ScanMode);
+        rows.push(ConfigRowKind::Watch);
         rows.push(ConfigRowKind::Header("Exclusions"));
         rows.push(ConfigRowKind::RespectGitignore);
         rows.push(ConfigRowKind::GlobalExclusions);
@@ -461,6 +464,7 @@ impl ConfigState {
                 SettingChange::CheckUpdates(!settings.saved().check_updates)
             }
             Some(ConfigRowKind::Mouse) => SettingChange::Mouse(!settings.mouse()),
+            Some(ConfigRowKind::Watch) => SettingChange::Watch(!settings.watch()),
             Some(ConfigRowKind::Theme) => return ConfigIntent::ToggleTheme,
             _ => return ConfigIntent::None,
         };
@@ -593,9 +597,9 @@ mod tests {
         let rows = ConfigState::rows(context);
         // Header + Auto + Disabled + 2 tools + Updates header + CheckUpdates + Mouse header + Mouse
         // + Theme header + Theme + Diff View header + DiffContext
-        // + Scan header + ScanMode + Exclusions header + two controls + provenance
+        // + Scan header + ScanMode + Watch + Exclusions header + two controls + provenance
         // + Key Bindings header + the read-only count
-        assert_eq!(rows.len(), 21);
+        assert_eq!(rows.len(), 22);
         assert!(matches!(
             rows[0],
             ConfigRowKind::Header("External Diff Tool")
@@ -626,12 +630,13 @@ mod tests {
         assert!(matches!(rows[12], ConfigRowKind::DiffContext));
         assert!(matches!(rows[13], ConfigRowKind::Header("Scan")));
         assert!(matches!(rows[14], ConfigRowKind::ScanMode));
-        assert!(matches!(rows[15], ConfigRowKind::Header("Exclusions")));
-        assert!(matches!(rows[16], ConfigRowKind::RespectGitignore));
-        assert!(matches!(rows[17], ConfigRowKind::GlobalExclusions));
-        assert!(matches!(rows[18], ConfigRowKind::IgnoreSources));
-        assert!(matches!(rows[19], ConfigRowKind::Header("Key Bindings")));
-        assert!(matches!(rows[20], ConfigRowKind::KeyBindings));
+        assert!(matches!(rows[15], ConfigRowKind::Watch));
+        assert!(matches!(rows[16], ConfigRowKind::Header("Exclusions")));
+        assert!(matches!(rows[17], ConfigRowKind::RespectGitignore));
+        assert!(matches!(rows[18], ConfigRowKind::GlobalExclusions));
+        assert!(matches!(rows[19], ConfigRowKind::IgnoreSources));
+        assert!(matches!(rows[20], ConfigRowKind::Header("Key Bindings")));
+        assert!(matches!(rows[21], ConfigRowKind::KeyBindings));
 
         let mut config = ConfigState::default();
         config.ensure_selection(context);
@@ -639,9 +644,9 @@ mod tests {
 
         // Selectable indices: 1 (Auto), 2 (Disabled), 3 (Vim available),
         // 6 (CheckUpdates), 8 (Mouse), 10 (Theme), 12 (DiffContext),
-        // 14 (ScanMode), 16 (RespectGitignore), 17 (GlobalExclusions)
+        // 14 (ScanMode), 15 (Watch), 17 (RespectGitignore), 18 (GlobalExclusions)
         // (4 is Code unavailable -> skipped!)
-        for expected in [2, 3, 6, 8, 10, 12, 14, 16, 17, 1] {
+        for expected in [2, 3, 6, 8, 10, 12, 14, 15, 17, 18, 1] {
             assert_eq!(
                 config.handle(ConfigGesture::MoveDown, context),
                 ConfigIntent::None
@@ -650,14 +655,14 @@ mod tests {
         }
 
         config.handle(ConfigGesture::MoveUp, context);
-        assert_eq!(config.selected_idx(), 17);
+        assert_eq!(config.selected_idx(), 18);
 
         // A click on the unavailable tool is refused, and asks for nothing.
         assert_eq!(
             config.handle(ConfigGesture::Click(4), context),
             ConfigIntent::None
         );
-        assert_eq!(config.selected_idx(), 17); // unchanged
+        assert_eq!(config.selected_idx(), 18); // unchanged
     }
 
     #[test]

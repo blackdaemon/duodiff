@@ -449,16 +449,29 @@ impl DirectoryTreeState {
         }
     }
 
+    /// Whether `node`, a scan of the directory at `path` (the root for an
+    /// empty path), differs from what the tree holds there. True when the
+    /// tree has nothing there yet.
+    pub(crate) fn differs_at(&self, path: &Path, node: &AlignedNode) -> bool {
+        let held = match &self.root_node {
+            Some(root) if path.as_os_str().is_empty() => Some(root),
+            Some(root) => crate::diff::subtree(root, path),
+            None => None,
+        };
+        held != Some(node)
+    }
+
     /// Adopt a finished scan's tree, keeping the expand state the previous
-    /// tree carried.
+    /// tree carried and the selected row where it is on screen.
     pub(crate) fn adopt(&mut self, node: AlignedNode) {
         self.root_node = Some(node);
         self.reconcile_expanded();
-        self.refresh();
+        self.refresh_after_scan();
     }
 
     /// Graft a freshly rescanned subtree into the tree, or adopt it wholesale
-    /// when there is no tree yet, keeping every directory's expand state.
+    /// when there is no tree yet, keeping every directory's expand state and
+    /// the selected row where it is on screen.
     /// Returns false, changing nothing, when `path` is not in the tree.
     pub(crate) fn graft_subtree(&mut self, path: &Path, node: AlignedNode) -> bool {
         let grafted = match self.root_node.as_mut() {
@@ -470,9 +483,20 @@ impl DirectoryTreeState {
         };
         if grafted {
             self.reconcile_expanded();
-            self.refresh();
+            self.refresh_after_scan();
         }
         grafted
+    }
+
+    /// Relist the tree after a scan replaced some of it. The cursor stays on
+    /// its row, and the row stays on the screen line it was on, so entries
+    /// appearing or vanishing above it do not move what the user is looking
+    /// at.
+    fn refresh_after_scan(&mut self) {
+        let line = self.selected_idx.saturating_sub(self.scroll_offset);
+        self.refresh();
+        self.scroll_offset = self.selected_idx.saturating_sub(line);
+        self.adjust_scroll(self.visible_height);
     }
 
     /// Expand the selected directory.
