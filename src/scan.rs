@@ -197,6 +197,31 @@ impl ScanJob {
             Self::Directory(path)
         }
     }
+
+    /// This scan, or the scan of the directory above the first directory on
+    /// the way down that either side's exclusion rules hide. A scan of a
+    /// directory applies the rules to what is in it, but takes the directory
+    /// itself as listed; one that a side hides, as a copy onto that side can
+    /// create, would show there although a scan of both roots does not list
+    /// it.
+    fn past_hidden_directories(
+        self,
+        left_ignore: &mut crate::ignore::IgnoreMatcher,
+        right_ignore: &mut crate::ignore::IgnoreMatcher,
+    ) -> Self {
+        let Self::Directory(path) = &self else {
+            return self;
+        };
+        let hidden = [left_ignore, right_ignore]
+            .into_iter()
+            .filter_map(|rules| rules.first_hidden(path, true))
+            .min_by_key(|hidden| hidden.components().count());
+        match hidden.as_deref().and_then(std::path::Path::parent) {
+            None => self,
+            Some(above) if above.as_os_str().is_empty() => Self::Full,
+            Some(above) => Self::Directory(above.to_path_buf()),
+        }
+    }
 }
 
 /// The deepest directory both relative paths are in; empty for the root.
@@ -225,10 +250,6 @@ pub(crate) fn start(
     watch_ready: Option<crate::watch::WatchReady>,
     tx: tokio::sync::mpsc::Sender<AppEvent>,
 ) {
-    let path = match &job {
-        ScanJob::Full => PathBuf::new(),
-        ScanJob::Directory(path) => path.clone(),
-    };
     let (prog_tx, mut prog_rx) = tokio::sync::mpsc::channel::<usize>(100);
     let app_tx = tx.clone();
     tokio::spawn(async move {
@@ -248,10 +269,16 @@ pub(crate) fn start(
             ready.wait().await;
         }
         let root = tokio::task::spawn_blocking(move || {
+            // Reads rule files, so off the event loop.
+            let job = job.past_hidden_directories(&mut left_ignore, &mut right_ignore);
+            let path = match &job {
+                ScanJob::Full => PathBuf::new(),
+                ScanJob::Directory(path) => path.clone(),
+            };
             let mut on_progress = |count: usize| {
                 let _ = prog_tx.try_send(count);
             };
-            crate::diff::align_directories(
+            let scanned = crate::diff::align_directories(
                 &left,
                 &right,
                 &path,
@@ -259,12 +286,13 @@ pub(crate) fn start(
                 &mut left_ignore,
                 &mut right_ignore,
                 &mut on_progress,
-            )
+            );
+            (job, scanned)
         })
         .await;
 
         match root {
-            Ok(Ok(node)) => {
+            Ok((job, Ok(node))) => {
                 let node = Box::new(node);
                 let event = match job {
                     ScanJob::Full => AppEvent::ScanFinished { generation, node },
@@ -276,7 +304,7 @@ pub(crate) fn start(
                 };
                 let _ = tx.send(event).await;
             }
-            Ok(Err(err)) => {
+            Ok((_, Err(err))) => {
                 let _ = tx
                     .send(AppEvent::Error {
                         generation,
@@ -612,6 +640,52 @@ mod tests {
             }
             other => panic!("expected the directory's result, got {other:?}"),
         }
+    }
+
+    /// A scan of a directory one side's rules hide (a copy onto that side
+    /// created it), or of one inside it, scans the directory above the
+    /// hidden one instead, which leaves it out on that side as a scan of
+    /// both roots does; at the top level, that is both roots. (`start` runs
+    /// it; the tests leave `start` alone, as other branches change its
+    /// arguments.)
+    #[test]
+    fn a_scan_of_a_hidden_directory_scans_the_one_above() {
+        let (left, right) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(left.path().join(".gitignore"), "dist\n").unwrap();
+        for root in [left.path(), right.path()] {
+            std::fs::create_dir_all(root.join("bin/dist/sub")).unwrap();
+            std::fs::write(root.join("bin/dist/sub/app.js"), "app").unwrap();
+            std::fs::create_dir_all(root.join("dist")).unwrap();
+        }
+        let rules = |root: &Path| {
+            crate::ignore::IgnoreMatcher::for_root(root.to_path_buf(), &[], true, &[]).unwrap()
+        };
+        let (mut left_rules, mut right_rules) = (rules(left.path()), rules(right.path()));
+        let mut widened = |path: &str| {
+            ScanJob::Directory(path.into())
+                .past_hidden_directories(&mut left_rules, &mut right_rules)
+        };
+
+        assert_eq!(widened("bin/dist/sub"), ScanJob::Directory("bin".into()));
+        assert_eq!(widened("dist"), ScanJob::Full);
+        assert_eq!(widened("bin"), ScanJob::Directory("bin".into()));
+
+        let node = crate::diff::align_directories(
+            left.path(),
+            right.path(),
+            Path::new("bin"),
+            false,
+            &mut rules(left.path()),
+            &mut rules(right.path()),
+            &mut |_| {},
+        )
+        .unwrap();
+        let dist = node
+            .children
+            .iter()
+            .find(|child| child.name == "dist")
+            .unwrap();
+        assert!(dist.left.is_none() && dist.right.is_some(), "{dist:?}");
     }
 
     /// Issue #238: the Palette runs the same flow as the `c` key — persist,

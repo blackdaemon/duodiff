@@ -72,6 +72,26 @@ impl IgnoreMatcher {
     }
 }
 
+impl IgnoreMatcher {
+    /// The first of `relative_path`'s directories, from the top down, or the
+    /// path itself (a directory when `is_dir`), that these rules hide; `None`
+    /// when a scan would list the path. A scan never looks inside a hidden
+    /// directory, so the rules are asked about each directory on the way, as
+    /// it does. A rule file that cannot be read hides nothing here.
+    pub fn first_hidden(&mut self, relative_path: &Path, is_dir: bool) -> Option<PathBuf> {
+        let mut path = PathBuf::new();
+        let mut components = relative_path.components().peekable();
+        while let Some(component) = components.next() {
+            path.push(component);
+            let last = components.peek().is_none();
+            if self.is_ignored(&path, !last || is_dir).unwrap_or(false) {
+                return Some(path);
+            }
+        }
+        None
+    }
+}
+
 impl Default for IgnoreMatcher {
     fn default() -> Self {
         Self::for_root(std::env::current_dir().unwrap_or_default(), &[], true, &[])
@@ -111,6 +131,25 @@ mod tests {
             &cli.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         )
         .unwrap()
+    }
+
+    /// A path is hidden when a directory above it is, as a scan never
+    /// looks inside that directory, and the topmost one is named.
+    #[test]
+    fn the_first_hidden_directory_on_a_path_is_found() {
+        let root = tempdir().unwrap();
+        fs::write(root.path().join(".gitignore"), "dist\n*.log\n").unwrap();
+        let mut rules = matcher(root.path(), &[], true, &[]);
+
+        assert_eq!(
+            rules.first_hidden(Path::new("bin/dist/sub/app.js"), false),
+            Some(PathBuf::from("bin/dist"))
+        );
+        assert_eq!(
+            rules.first_hidden(Path::new("bin/a.log"), false),
+            Some(PathBuf::from("bin/a.log"))
+        );
+        assert_eq!(rules.first_hidden(Path::new("bin/app.js"), false), None);
     }
 
     #[test]

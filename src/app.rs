@@ -167,6 +167,10 @@ pub struct App {
     config: ConfigState,
     palette: PaletteState,
     confirm_modal: Option<ConfirmModal>,
+    /// The side whose exclusion rules hide an entry just copied onto it, for
+    /// the copy's toast to say why the tree does not show it there; see
+    /// [`App::set_status`].
+    copied_out_of_sight: Option<Side>,
     /// Transient status toast: (message, is_error, created_at)
     status_message: Option<(String, bool, Instant)>,
     /// Changes on disk, on the side each happened, that a scan has to
@@ -242,6 +246,7 @@ impl App {
             config: ConfigState::default(),
             palette: PaletteState::default(),
             confirm_modal: None,
+            copied_out_of_sight: None,
             status_message,
             unsettled_changes: Vec::new(),
             directory_tree: {
@@ -669,8 +674,21 @@ impl App {
 
     /// Set a transient status message displayed in the footer.
     /// `is_error` = true → red styling, false → green styling.
+    ///
+    /// The first message after [`App::request_subtree_rescan`] followed a
+    /// copy onto a side that hides it (the copy's own toast) says so.
     pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
-        self.status_message = Some((msg.into(), is_error, Instant::now()));
+        let mut msg = msg.into();
+        if let Some(side) = self.copied_out_of_sight.take() {
+            if !is_error {
+                let side = match side {
+                    Side::Left => "left",
+                    Side::Right => "right",
+                };
+                msg.push_str(&format!(" (hidden on the {side} by its exclusion rules)"));
+            }
+        }
+        self.status_message = Some((msg, is_error, Instant::now()));
     }
 
     /// Active footer toast, if any: `(message, is_error)`.
@@ -816,7 +834,14 @@ impl App {
     /// `copied_is_dir`): a background scan of just the directory it landed
     /// in, when [`ScanState::request_directory`](crate::scan::ScanState::request_directory)
     /// can keep it to that.
+    ///
+    /// A copy onto a side whose exclusion rules hide it does not show there,
+    /// as a scan does not list it: the copy's toast says why.
     pub(crate) fn request_subtree_rescan(&mut self, copied: &Path, copied_is_dir: bool) {
+        self.copied_out_of_sight = Side::BOTH.into_iter().find(|side| {
+            let rules = &mut self.roots.side_mut(*side).ignore;
+            rules.first_hidden(copied, copied_is_dir).is_some()
+        });
         let path = if copied_is_dir {
             copied.to_path_buf()
         } else {
@@ -2051,6 +2076,45 @@ mod tests {
             })
         );
         assert!(app.directory_tree().tree_summary().is_some());
+    }
+
+    /// A copy onto a side whose `.gitignore` hides it lands on disk but not
+    /// in the tree there, as a scan of both roots does not list it: the
+    /// copy's toast says why, and only that toast.
+    #[test]
+    fn a_copy_the_destination_hides_says_so_in_its_toast() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        std::fs::write(left.path().join(".gitignore"), "dist\n").unwrap();
+        std::fs::create_dir_all(left.path().join("bin")).unwrap();
+        std::fs::create_dir_all(right.path().join("bin/dist")).unwrap();
+        std::fs::write(right.path().join("bin/dist/app.js"), "app").unwrap();
+        let mut app = App::new(left.path().to_path_buf(), right.path().to_path_buf());
+
+        // As a confirmed copy writes it, then follows it.
+        std::fs::create_dir_all(left.path().join("bin/dist")).unwrap();
+        std::fs::copy(
+            right.path().join("bin/dist/app.js"),
+            left.path().join("bin/dist/app.js"),
+        )
+        .unwrap();
+        app.request_subtree_rescan(Path::new("bin/dist/app.js"), false);
+        app.set_status("Copied 'app.js'", false);
+
+        assert_eq!(
+            app.status_toast(),
+            Some((
+                "Copied 'app.js' (hidden on the left by its exclusion rules)",
+                false
+            ))
+        );
+        app.set_status("Something else", false);
+        assert_eq!(app.status_toast(), Some(("Something else", false)));
+
+        // A copy the destination shows says nothing more.
+        app.request_subtree_rescan(Path::new("bin/app.js"), false);
+        app.set_status("Copied 'app.js'", false);
+        assert_eq!(app.status_toast(), Some(("Copied 'app.js'", false)));
     }
 
     #[test]

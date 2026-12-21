@@ -56,9 +56,12 @@ refuses staging, saving, and copying into it.
 Copy a file or a whole directory between panes with `L` / `R`, or copy one
 staged change block from the File Diff view. Every copy asks for confirmation
 and re-scans afterwards. A directory copy follows the scan's own entry list, so
-excluded paths and files created after the scan stay out of it. A copied file
-keeps its source's modified time, as `cp -p` does, so a fast scan shows the
-pair as identical.
+excluded paths and files created after the scan stay out of it. A copy onto a
+side whose exclusion rules hide it (a `.gitignore` there listing its folder,
+say) lands on disk but is not shown on that side, as no scan lists it; the
+toast says so.
+A copied file keeps its source's modified time, as `cp -p` does, so a fast
+scan shows the pair as identical.
 
 A copy runs in the background. One that takes longer than 300 ms shows a
 progress popup: a bar filled by bytes, files and bytes copied out of what the
