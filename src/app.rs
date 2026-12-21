@@ -603,12 +603,24 @@ impl App {
         self.mouse_capture.take()
     }
 
+    /// The scan for the event loop to start now, taken. None while a copy
+    /// runs: a scan asked for meanwhile (a Config change that rescans, say)
+    /// waits for it to finish, as one started then would list a tree the
+    /// copy is still writing, and the copy's own follow-up, finding it
+    /// running, would widen to both whole trees.
+    pub(crate) fn take_next_scan(&mut self) -> Option<crate::scan::ScanJob> {
+        if self.copy.in_progress() {
+            return None;
+        }
+        self.scan.take_next()
+    }
+
     /// What changes have left for the event loop since it last looked —
     /// the scan to start, and the mouse capture to switch to — taken, so a
     /// test sees only what the next step asks for.
     #[cfg(test)]
     pub(crate) fn take_pending(&mut self) -> (Option<crate::scan::ScanJob>, Option<bool>) {
-        (self.scan.take_next(), self.take_mouse_capture())
+        (self.take_next_scan(), self.take_mouse_capture())
     }
 
     /// Flip between the dark and light theme and persist the choice.
@@ -4268,6 +4280,32 @@ mod tests {
             listed_paths(app.directory_tree()),
             ["first.txt", "a", "a/b", "top.txt", "new", "new/x.txt"],
             "a/b stays collapsed; a directory new to the tree keeps the scanner's default"
+        );
+    }
+
+    /// A scan asked for while a copy runs waits until the copy finishes,
+    /// and then starts.
+    #[test]
+    fn a_scan_asked_for_during_a_copy_waits_for_it() {
+        let mut app = App::new(PathBuf::from("/left"), PathBuf::from("/right"));
+        app.begin_copy(&crate::copy::CopyJob {
+            relative_path: PathBuf::from("log"),
+            name: "log".to_string(),
+            source: PathBuf::from("/left/log"),
+            destination: PathBuf::from("/right/log"),
+            destination_root: PathBuf::from("/right"),
+            entries: Some(Vec::new()),
+            total: crate::write::Copied::default(),
+        });
+        app.request_rescan();
+
+        assert_eq!(app.take_pending(), (None, None), "no scan starts mid-copy");
+
+        app.copy_mut().finish();
+        assert_eq!(
+            app.take_pending(),
+            (Some(crate::scan::ScanJob::Full), None),
+            "it starts afterwards"
         );
     }
 
