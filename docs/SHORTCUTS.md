@@ -18,6 +18,20 @@ A confirm dialog captures all keyboard and mouse input while it is open. It lead
 
 ---
 
+## Open screen
+
+Started without two paths on a terminal — `duodiff`, or `duodiff <left>` — `duodiff` opens the Open screen to choose them. Both fields start on the current directory, or Left on the path given, with typing in the first field still to fill. Either path may be a directory or a file, as on the command line. A pair that cannot be compared stays on the screen with the reason. Without a terminal, or with `--check`, a missing path is an error as before.
+
+| Key | Description |
+| --- | --- |
+| *(typing)* | Edit the focused path; `q` is typed like any other letter. `~` is your home directory. |
+| `Tab` | Complete the path from what is on disk. One match fills in; several fill in as far as they agree and are listed below the field. Dotfiles match only after a `.`. |
+| `Up` / `Down` / `Shift+Tab` | Move between the Left and Right fields. |
+| `Enter` | On Left, move to Right; on Right, compare the two paths. Two fields naming the same directory or file stay on the screen until one changes. |
+| `Esc` / `Ctrl+C` | Quit. |
+
+---
+
 ## 1. Directory Tree View
 
 An active directory scan shows a centered progress window with an animation, elapsed seconds, and the number of items scanned. Keyboard navigation stays available; the window yields to Help, Config, the Command Palette, and confirmation dialogs. Clicks and scrolling inside the window do not reach the rows beneath it.

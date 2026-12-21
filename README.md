@@ -32,7 +32,8 @@ duodiff <left-file> <right-file>
 ```
 
 Move with `j`/`k` or the arrow keys, `Enter` opens the diff view, `?` opens
-Help, and `q` quits. Two files open straight in the diff view.
+Help, and `q` quits. Two files open straight in the diff view. Run `duodiff`
+without paths to choose them on screen, with `Tab` completion.
 
 ## Docs
 
