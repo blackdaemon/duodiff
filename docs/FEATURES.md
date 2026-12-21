@@ -56,7 +56,9 @@ refuses staging, saving, and copying into it.
 Copy a file or a whole directory between panes with `L` / `R`, or copy one
 staged change block from the File Diff view. Every copy asks for confirmation
 and re-scans afterwards. A directory copy follows the scan's own entry list, so
-excluded paths and files created after the scan stay out of it.
+excluded paths and files created after the scan stay out of it. A copied file
+keeps its source's modified time, as `cp -p` does, so a fast scan shows the
+pair as identical.
 
 ## Filter
 

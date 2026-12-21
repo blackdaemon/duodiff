@@ -1,7 +1,8 @@
 //! Writing to either root on disk, safely: every copy stays inside the
 //! destination root, a symlink is recreated rather than followed, a directory
-//! copy takes exactly the entries the scan listed (Issue #235), and a save
-//! lands all of its files or none.
+//! copy takes exactly the entries the scan listed (Issue #235), a copied file
+//! keeps its source's modified time, and a save lands all of its files or
+//! none.
 
 /// Copy exactly the entries the scan listed under a directory, relative to it.
 ///
@@ -47,9 +48,44 @@ pub(crate) fn copy_scanned_subtree(
         } else {
             remove_destination_symlink(&dst)?;
             std::fs::copy(&src, &dst)?;
+            keep_modified_time(&meta, &dst);
         }
     }
     Ok(())
+}
+
+/// Give the file just copied to `dst` the modified time of its source, whose
+/// metadata is `source`, as `cp -p` does: the copy holds the same content
+/// as the source, and a fast scan, which trusts equal sizes and times, then
+/// shows the pair as identical rather than not compared.
+///
+/// Best effort: a filesystem that refuses the time leaves the copy as it is,
+/// which only shows as not compared in fast mode.
+pub(crate) fn keep_modified_time(source: &std::fs::Metadata, dst: &std::path::Path) {
+    let Ok(modified) = source.modified() else {
+        return;
+    };
+    if let Ok(file) = open_to_set_times(dst) {
+        let _ = file.set_modified(modified);
+    }
+}
+
+/// Open `path` so its times can be set even when the copy made it read-only,
+/// as a copy of a read-only source is.
+fn open_to_set_times(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        // The owner may set a file's times through any descriptor.
+        std::fs::File::open(path)
+    }
 }
 
 /// Absolute, cwd-resolved, lexically normalized form of `path`.
@@ -171,7 +207,9 @@ pub(crate) fn copy_entry_checked(
             std::fs::create_dir_all(parent)?;
         }
         remove_destination_symlink(dst)?;
-        std::fs::copy(src, dst).map(|_| ())
+        std::fs::copy(src, dst)?;
+        keep_modified_time(&meta, dst);
+        Ok(())
     } else {
         Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -400,6 +438,60 @@ mod tests {
                     .map(|m| m.file_type().is_symlink())
                     .unwrap_or(false)
         );
+    }
+
+    /// A file with its modified time set an hour back, for a copy to keep.
+    fn file_from_an_hour_ago(path: &std::path::Path) -> std::time::SystemTime {
+        std::fs::write(path, "content").unwrap();
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    fn modified(path: &std::path::Path) -> std::time::SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    /// Tests call `keep_modified_time` after a plain copy: the copy
+    /// functions call it the same way, and their signatures differ between
+    /// the branches this one merges with.
+    fn copy_keeping_time(source: &std::path::Path, copy: &std::path::Path) {
+        std::fs::copy(source, copy).unwrap();
+        keep_modified_time(&std::fs::symlink_metadata(source).unwrap(), copy);
+    }
+
+    #[test]
+    fn a_copied_file_keeps_its_modified_time() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let earlier = file_from_an_hour_ago(&left.path().join("a.txt"));
+
+        copy_keeping_time(&left.path().join("a.txt"), &right.path().join("a.txt"));
+
+        assert_eq!(modified(&right.path().join("a.txt")), earlier);
+    }
+
+    /// A copy of a read-only file is read-only too, and still gets the time.
+    #[test]
+    fn a_copied_read_only_file_keeps_its_modified_time() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let source = left.path().join("a.txt");
+        let earlier = file_from_an_hour_ago(&source);
+        let mut permissions = std::fs::metadata(&source).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&source, permissions).unwrap();
+
+        let copied = right.path().join("a.txt");
+        copy_keeping_time(&source, &copied);
+
+        assert!(std::fs::metadata(&copied).unwrap().permissions().readonly());
+        assert_eq!(modified(&copied), earlier);
     }
 
     /// An entry the scan saw as a file but that is now a directory is not
